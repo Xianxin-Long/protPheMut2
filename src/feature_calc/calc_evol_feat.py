@@ -291,17 +291,20 @@ class EvolEncoder:
             })
 
     def encode(self) -> None:
-        """Adds F01, F02, and F03 to each stored mutation record in place.
+        """Adds E01, E02, and E03 to each stored mutation record in place.
 
-        F01 is sequence-weighted site entropy normalized by log(20). F02 is
+        E01 is sequence-weighted site entropy normalized by log(20). E02 is
         the negative natural-log mutant-to-wild-type count ratio with a
-        uniform pseudocount. F03 is the mean of the three highest eligible
+        uniform pseudocount. E03 is the mean of the three highest eligible
         APC-corrected cross-chain MI scores, or NaN when unavailable or when
         is_complex is False. Mutation positions must index the first chain.
-        Cross-chain MI is calculated only for complexes.
+        Sequence weights are calculated once from the full alignment and shared
+        by site entropy and cross-chain MI. MI is calculated only for complexes.
         """
+        weights = entropy.calculate_sequence_weights(self.msa.encoded_msa)
         site_entropies, counts = entropy.calculate_site_entropy(
-            self.msa.encoded_msa
+            self.msa.encoded_msa,
+            weights=weights,
         )
         if self.is_complex:
             a_start, a_end = self.msa.chain_slices[0]
@@ -309,6 +312,7 @@ class EvolEncoder:
             mi_scores = mutual_information.calculate_cross_chain_mi(
                 encoded_msa=self.msa.encoded_msa,
                 chain_length_a=length_a,
+                weights=weights,
             )
 
         for record in self.mutations:

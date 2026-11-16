@@ -69,17 +69,39 @@ def calculate_sequence_weights(
     return 1.0 / neighbor_counts
 
 
+@numba.njit
+def _calculate_weighted_counts(
+    encoded_msa: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Counts standard amino acids in sequence order using float64 weights."""
+    n_sequences, n_positions = encoded_msa.shape
+    counts = np.zeros((n_positions, 20), dtype=np.float64)
+    for i in range(n_sequences):
+        for j in range(n_positions):
+            amino_acid = encoded_msa[i, j]
+            if amino_acid < 20:
+                counts[j, amino_acid] += weights[i]
+    return counts
+
+
 def calculate_site_entropy(
     encoded_msa: np.ndarray,
+    *,
+    weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Calculates normalized site entropy and weighted amino acid counts.
 
-    Sequence weights use an identity threshold of 0.8. Gaps and unknown residues
-    do not contribute to counts or to the normalization of site frequencies.
+    Default sequence weights use an identity threshold of 0.8. Gaps and unknown
+    residues do not contribute to counts or site-frequency normalization.
 
     Args:
         encoded_msa: Integer alignment of shape (n_sequences, n_positions), with
             nonnegative residue codes. Codes below 20 are standard amino acids.
+        weights: Optional precomputed nonnegative sequence weights of shape
+            (n_sequences,), in alignment row order. Calculate these from the
+            full alignment before selecting columns. If None, calculate weights
+            from encoded_msa using an identity threshold of 0.8.
 
     Returns:
         A tuple containing entropies of shape (n_positions,) and weighted counts
@@ -88,18 +110,18 @@ def calculate_site_entropy(
         counts.
 
     Raises:
+        ValueError: If supplied weights do not have shape (n_sequences,).
         ZeroDivisionError: If sequence weighting compares a pair with no
-            standard amino acids.
+            standard amino acids and weights were not supplied.
     """
-    weights = calculate_sequence_weights(encoded_msa)
-    n_sequences, n_positions = encoded_msa.shape
-
-    counts = np.zeros((n_positions, 20), dtype=np.float64)
-    for i in range(n_sequences):
-        for j in range(n_positions):
-            amino_acid = encoded_msa[i, j]
-            if amino_acid < 20:
-                counts[j, amino_acid] += weights[i]
+    if weights is None:
+        weights = calculate_sequence_weights(encoded_msa)
+    else:
+        weights = np.asarray(weights, dtype=np.float64)
+        if weights.shape != (encoded_msa.shape[0],):
+            raise ValueError("weights must have shape (n_sequences,)")
+    n_positions = encoded_msa.shape[1]
+    counts = _calculate_weighted_counts(encoded_msa, weights)
 
     frequencies = np.full((n_positions, 20), np.nan, dtype=np.float64)
     for j in range(n_positions):

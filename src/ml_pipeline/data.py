@@ -13,14 +13,14 @@ def split_by_position(
     """Split rows into training and test sets without shared sites.
 
     Args:
-        df: Data for one protein, containing a Site column.
+        df: Data for one protein, containing a site column.
         test_size: Fraction of distinct sites assigned to the test set.
         random_state: Seed controlling the grouped split.
 
     Returns:
         Training and test row positions for use with df.iloc, not index labels.
     """
-    groups = df["Site"].to_numpy()
+    groups = df["site"].to_numpy()
     splitter = model_selection.GroupShuffleSplit(
         n_splits=1,
         test_size=test_size,
@@ -38,7 +38,7 @@ def cross_validation_split(
     """Build stratified CV folds that keep each site's mutations together.
 
     Args:
-        train_dataset: Training rows with label and Site columns.
+        train_dataset: Training rows with label and site columns.
         n_splits: Number of validation folds.
         random_state: Seed controlling the shuffled grouped folds.
 
@@ -54,5 +54,5 @@ def cross_validation_split(
     return list(splitter.split(
         train_dataset,
         y=train_dataset["label"],
-        groups=train_dataset["Site"],
+        groups=train_dataset["site"],
     ))

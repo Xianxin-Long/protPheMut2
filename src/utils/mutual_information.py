@@ -132,12 +132,14 @@ def calculate_cross_chain_mi(
     encoded_msa: np.ndarray,
     chain_length_a: int,
     min_pair_depth: float = 100.0,
+    *,
+    weights: np.ndarray | None = None,
 ) -> dict:
     """Scores each eligible chain A position by its three strongest B partners.
 
-    Sequence weights are calculated from the full alignment. Average product
-    correction is applied to the matrix of all retained A and B columns before
-    selecting partners with sufficient effective pair depth.
+    Sequence weights are calculated from the full alignment unless supplied.
+    Average product correction is applied to the matrix of all retained A and B
+    columns before selecting partners with sufficient effective pair depth.
 
     Args:
         encoded_msa: Nonempty integer alignment of shape (num_sequences,
@@ -148,14 +150,27 @@ def calculate_cross_chain_mi(
             chain A. All remaining columns belong to chain B.
         min_pair_depth: Minimum sum of sequence weights for rows valid at both
             positions of a pair, including the threshold.
+        weights: Optional precomputed nonnegative sequence weights of shape
+            (num_sequences,), in alignment row order, with a positive sum.
+            Calculate these from the full alignment before filtering columns.
+            If None, calculate weights from encoded_msa at identity threshold
+            0.8.
 
     Returns:
         A dictionary mapping original zero-based chain A column indices to the
         mean of their three highest APC-corrected mutual information scores.
         Ineligible positions and positions with fewer than three qualifying
         chain B partners are omitted. Values can be NaN if APC is undefined.
+
+    Raises:
+        ValueError: If supplied weights do not have shape (num_sequences,).
     """
-    weights = calculate_sequence_weights(encoded_msa)
+    if weights is None:
+        weights = calculate_sequence_weights(encoded_msa)
+    else:
+        weights = np.asarray(weights, dtype=np.float64)
+        if weights.shape != (encoded_msa.shape[0],):
+            raise ValueError("weights must have shape (num_sequences,)")
     columns = select_mi_columns(encoded_msa, weights)
 
     a_indices = np.flatnonzero(columns < chain_length_a)

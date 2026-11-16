@@ -1,0 +1,103 @@
+"""Compute multiclass evaluation metrics and macro-averaged ROC/PR curves."""
+
+import numpy as np
+from sklearn import metrics
+from sklearn.ensemble import StackingClassifier
+
+
+def macro_curve_xy(
+    Y: np.ndarray,
+    y_score: np.ndarray,
+    n_points: int = 1001
+) -> tuple[tuple, tuple]:
+    """Compute macro-averaged one-vs-rest ROC and precision-recall curves.
+
+    Each class contributes equally to the averaged curves. ROC curves are
+    linearly interpolated onto a uniform false-positive-rate grid. PR curves
+    use the union of observed recall values and the precision at the first
+    class-specific recall value greater than or equal to each grid value.
+
+    Args:
+        Y: One-hot class indicators of shape (n_samples, n_classes). Column i
+            is 1 for samples in class i and 0 otherwise, matching column i of
+            y_score. Binary classification requires both class columns, giving
+            shape (n_samples, 2). Each column needs positive and negative
+            examples for its ROC curve to be defined.
+        y_score: Class scores of shape (n_samples, n_classes). Column i must
+            contain the scores for class i, with larger scores indicating
+            greater confidence in that class.
+        n_points: Number of points in the uniform ROC grid from zero to one.
+            Defaults to 1001. The PR grid is determined by observed recall
+            values and does not use this value.
+
+    Returns:
+        A pair of curve tuples, ((roc_x, roc_y), (pr_x, pr_y)), containing
+        one-dimensional NumPy arrays. roc_x and roc_y are false positive rates
+        and mean true positive rates, each of length n_points. pr_x and pr_y
+        are the sorted unique recall values and corresponding mean precisions.
+    """
+    classes = np.arange(y_score.shape[1])
+    roc_x = np.linspace(0, 1, n_points)
+    tpr_list = []
+    pr_list = []
+
+    for i in range(len(classes)):
+        fpr, tpr, _ = metrics.roc_curve(Y[:, i], y_score[:, i])
+        tpr_list.append(np.interp(roc_x, fpr, tpr))
+
+        precision, recall, _ = metrics.precision_recall_curve(Y[:, i], y_score[:, i])
+        # Store recall in ascending order for the later searchsorted lookup.
+        pr_list.append((recall[::-1], precision[::-1]))
+
+    roc_y = np.mean(tpr_list, axis=0)
+
+    pr_x = np.unique(np.concatenate([r for r, p in pr_list]))
+    # Align each class's precision to the shared recall grid before averaging.
+    pr_y = np.mean([p[np.searchsorted(r, pr_x, side="left")] for r, p in pr_list], axis=0)
+
+    return (roc_x, roc_y), (pr_x, pr_y)
+
+
+def evaluation(
+    model: StackingClassifier,
+    X_test: np.ndarray,
+    y_test: np.ndarray
+) -> dict:
+    """Evaluate a fitted multiclass stacking classifier on a test set.
+
+    Args:
+        model: Fitted stacking classifier supporting predict and predict_proba.
+            Its probability columns must correspond to integer class labels
+            zero through n_classes - 1 in that order.
+        X_test: Test feature matrix of shape (n_samples, n_features), with the
+            same feature order used when fitting the model.
+        y_test: True integer class labels of shape (n_samples,), aligned with
+            X_test. The test set must contain every class expected by model.
+
+    Returns:
+        A dictionary containing the following scalar metrics and curve tuples:
+            MCC: Matthews correlation coefficient.
+            balanced_accuracy: Mean recall across classes.
+            AUROC: Macro-averaged one-vs-rest area under the ROC curve.
+            AP: Macro-averaged average precision.
+            F1: Macro-averaged F1 score.
+            ROC: (false_positive_rates, mean_true_positive_rates) arrays from
+                macro_curve_xy, using its default grid size.
+            PR: (recall_values, mean_precisions) arrays from macro_curve_xy.
+    """
+    y_pred = model.predict(X_test)
+    y_proba = model.predict_proba(X_test)
+    Y = (y_test[:, None] == np.arange(y_proba.shape[1])).astype(int)
+
+    roc, pr = macro_curve_xy(Y, y_proba)
+
+    return {
+        "MCC": metrics.matthews_corrcoef(y_test, y_pred),
+        "balanced_accuracy": metrics.balanced_accuracy_score(y_test, y_pred),
+        "AUROC": metrics.roc_auc_score(Y, y_proba, average="macro", multi_class="ovr"),
+        "AP": metrics.average_precision_score(Y, y_proba, average="macro"),
+        "F1": metrics.f1_score(y_test, y_pred, average="macro"),
+        "ROC": roc,
+        "PR": pr
+    }
+
