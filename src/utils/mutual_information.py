@@ -112,17 +112,21 @@ def apply_apc(raw_scores: np.ndarray) -> np.ndarray:
         A new float64 array with the same shape and a zero diagonal. Each
         off-diagonal entry is reduced by the product of its row and column
         means divided by the overall mean. Negative corrected scores are
-        retained. Undefined means can produce nonfinite off-diagonal values.
+        retained. Undefined corrections give NaN off the diagonal.
     """
     n_positions = raw_scores.shape[0]
     scores = np.array(raw_scores, dtype=np.float64, copy=True)
 
     np.fill_diagonal(scores, 0.0)
-
+    if n_positions < 2:
+        return scores
     row_means = scores.sum(axis=1) / (n_positions - 1)
     overall_mean = row_means.mean()
 
-    scores -= np.outer(row_means, row_means) / overall_mean
+    if overall_mean == 0 or not np.isfinite(overall_mean):
+        scores.fill(np.nan)
+    else:
+        scores -= np.outer(row_means, row_means) / overall_mean
     np.fill_diagonal(scores, 0.0)
 
     return scores
@@ -149,11 +153,14 @@ def _calculate_chain_mi(
 
     Returns:
         从 A 链原始比对列的零起始索引到得分的字典。每个得分为校正互信息
-        最高的三个合格伙伴的均值。合格伙伴少于三个的位点省略。
+        最高的三个合格伙伴的均值。未通过筛选或合格伙伴少于三个的位点为 NaN。
 
     Raises:
         ValueError: 提供的权重不是每条输入序列对应一个值的一维数组。
     """
+    scores = dict.fromkeys(range(chain_length_a), np.nan)
+    if not len(encoded_msa):
+        return scores
     if weights is None:
         weights = calculate_sequence_weights(encoded_msa)
     else:
@@ -165,17 +172,13 @@ def _calculate_chain_mi(
     columns = select_mi_columns(encoded_msa, weights)
 
     a_indices = np.flatnonzero(columns < chain_length_a)
-    if intra_chain:
-        if a_indices.size < 4:
-            return {}
-        partner_indices = a_indices
-    else:
-        partner_indices = np.flatnonzero(columns >= chain_length_a)
+    partner_indices = a_indices if intra_chain else np.flatnonzero(columns >= chain_length_a)
+    if not a_indices.size or partner_indices.size < (4 if intra_chain else 3):
+        return scores
 
     raw_mi, pair_depths = calculate_mi_matrix(encoded_msa[:, columns], weights)
     corrected = apply_apc(raw_mi)
 
-    scores = {}
     for i in a_indices:
         original_a = columns[i]
         candidates = partner_indices[
@@ -221,8 +224,8 @@ def calculate_cross_chain_mi(
     Returns:
         A dictionary mapping original zero-based chain A column indices to the
         mean of their three highest APC-corrected mutual information scores.
-        Ineligible positions and positions with fewer than three qualifying
-        chain B partners are omitted. Values can be NaN if APC is undefined.
+        Ineligible positions, positions with fewer than three qualifying chain B
+        partners, and undefined APC scores have value NaN.
 
     Raises:
         ValueError: If supplied weights do not have shape (num_sequences,).
@@ -253,8 +256,8 @@ def calculate_intra_chain_mi(
         A dictionary mapping original zero-based A column indices to the mean
         of their three highest MI scores after APC over retained A columns.
         Each position is paired only with other A positions. Positions with
-        fewer than three qualifying partners are omitted. Scores can be NaN
-        if APC is undefined.
+        fewer than three qualifying partners, ineligible positions, and undefined
+        APC scores have value NaN.
 
     Raises:
         ValueError: If supplied weights do not have shape (num_sequences,).

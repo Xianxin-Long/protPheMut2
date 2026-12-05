@@ -9,10 +9,10 @@ from statistics import mean, stdev
 import subprocess
 from tempfile import mkdtemp
 
-from scripts.residue_mapping import read_fasta_1
 from src.utils.energy_structure import prepare_structure
 from src.utils.foldx import FoldX
 from src.utils.mutations import read_mutations
+from src.utils.struct_chains import read_optional_reference
 
 
 _BRANCHES = {"A": "G01", "AB": "G02"}
@@ -95,7 +95,7 @@ class EnergyEncoder:
         self.group_b = (chain_b,) if isinstance(chain_b, str) else tuple(chain_b or ())
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
-        self.reference = read_fasta_1(reference_fasta) if reference_fasta is not None else None
+        self.reference = read_optional_reference(reference_fasta)
         self.low_confidence_sites = set(low_confidence_sites)
         self.interface_reliable = interface_reliable
         self.output_dir = Path(output_dir)
@@ -184,7 +184,7 @@ class EnergyEncoder:
             "foldx": backend.metadata if backend else None,
         }
         self._save_manifest(manifest)
-        if backend:
+        if backend is not None:
             self._score_branch(backend, "A", ("A", ""), jobs)
             self._save_manifest(manifest)
             if self.interface_reliable and (self.run_dir / "AB" / "input.pdb").is_file():

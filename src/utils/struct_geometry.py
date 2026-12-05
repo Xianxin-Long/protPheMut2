@@ -1,6 +1,6 @@
 """基于重原子坐标计算野生型参考残基及伙伴链的几何特征。"""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Set
 
 import numpy as np
 from Bio.PDB.Chain import Chain
@@ -59,7 +59,7 @@ def _contact_residues(coords: np.ndarray, tree: cKDTree, owners: list[int]) -> s
 def contact_features(
     target_residues: dict[int, Residue],
     partner: Chain,
-    positions: set[int],
+    positions: Set[int],
 ) -> dict[int, tuple[int, float, int | float]]:
     """按参考位点计算链内非局部接触数及伙伴链接触特征。
 

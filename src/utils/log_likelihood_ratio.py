@@ -3,7 +3,7 @@
 import numpy as np
 
 
-_AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
+_AMINO_ACID_INDEX = {aa: i for i, aa in enumerate("ACDEFGHIKLMNPQRSTVWY")}
 
 
 def calculate_substitution_score(
@@ -27,22 +27,16 @@ def calculate_substitution_score(
     Returns:
         The negative natural logarithm of the mutant-to-wild-type count ratio
         after adding pseudocounts. Positive scores favor the wild-type residue.
-        Returns NaN if the site has no observed amino acids.
-
-    Raises:
-        IndexError: If position - 1 is outside the array's index range.
-        ValueError: If an amino acid code is absent from the alphabet and the
-            site has observed amino acids.
+        Returns NaN for an unmapped site, unobserved column or unknown residue.
     """
+    if not 1 <= position <= len(weighted_counts):
+        return np.nan
     site_counts = weighted_counts[position - 1]
-    if site_counts.sum() == 0:
+    if site_counts.sum() == 0 or wt not in _AMINO_ACID_INDEX or mut not in _AMINO_ACID_INDEX:
         return np.nan
 
-    wt_index = _AMINO_ACIDS.index(wt)
-    mut_index = _AMINO_ACIDS.index(mut)
-
-    wt_count = site_counts[wt_index]
-    mut_count = site_counts[mut_index]
+    wt_count = site_counts[_AMINO_ACID_INDEX[wt]]
+    mut_count = site_counts[_AMINO_ACID_INDEX[mut]]
     pseudocount_per_amino_acid = alpha / 20
     score = -np.log(
         (mut_count + pseudocount_per_amino_acid)

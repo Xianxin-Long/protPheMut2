@@ -11,6 +11,26 @@ from Bio.PDB.Model import Model
 from Bio.PDB.Residue import Residue
 import numpy as np
 
+from scripts.residue_mapping import read_fasta_1
+
+
+def read_optional_reference(path: str | Path | None) -> str | None:
+    """读取用于校验结构野生型的可选参考序列。
+
+    Args:
+        path: 参考 FASTA 路径，省略时不使用参考序列校验。
+
+    Returns:
+        第一条参考序列。未指定路径时返回 None；指定文件不可读或没有有效记录
+        时返回空字符串，使需要该参考序列的位点保持缺失。
+    """
+    if path is None:
+        return None
+    try:
+        return read_fasta_1(path)
+    except (OSError, StopIteration, ValueError):
+        return ""
+
 
 def _conformers(residue):
     """枚举标准残基的各个替代构象及其可用重原子。

@@ -81,8 +81,9 @@ def _model_hash(path, aa, chain, site, chains):
     observed, atoms = set(), set()
     for line in data.decode("ascii", errors="replace").splitlines():
         if line.startswith("ATOM  "):
-            observed.add(line[21])
-            if line[21] == chain and line[22:27].strip() == site:
+            atom_chain = line[21:22]
+            observed.add(atom_chain)
+            if atom_chain == chain and line[22:27].strip() == site:
                 if _AA.get(line[17:20]) != aa or any(_number(line[i:i + 8]) is None for i in (30, 38, 46)):
                     return None
                 atoms.add(line[12:16].strip())
@@ -108,7 +109,7 @@ def _verified_dif(wt, mut, dif):
     return dif if abs(mut - wt - dif) <= tolerance + 1e-12 else None
 
 
-def _runs(folder, stem, substitution, binding, groups, recheck=None):
+def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None):
     """逐轮核对 PdbList 中的五对野生型和突变型模型并提取能量差。
 
     Args:
@@ -117,18 +118,15 @@ def _runs(folder, stem, substitution, binding, groups, recheck=None):
         substitution: 含野生型、链名、位点和突变型的 FoldX 替换字符串。
         binding: 为真时使用两组链的相互作用能，为假时使用总能量。
         groups: 按 Group1、Group2 排列的工具链名字符串对。
+        model_names: BuildModel 的 PdbList 中按行列出的模型文件名。
         recheck: 可选回调，接收目录和模型文件名对，在总能量核对失败时依次
             重算野生型和突变型能量。
 
     Returns:
         按运行编号排列的五条记录。可用的配对保存模型摘要、能量及差值来源，
         未取得有效配对差值的记录以 None 表示 delta。
-
-    Raises:
-        FileNotFoundError: 缺少 BuildModel 的 PdbList 文件。
     """
-    pdb_list = (folder / f"PdbList_{stem}.fxout").read_text().splitlines()
-    listed = Counter(PureWindowsPath(name).name for name in pdb_list)
+    listed = Counter(model_names)
     chains = set("".join(groups) if binding else groups[0])
     if not binding:
         raw = _scores(folder / f"Raw_{stem}.fxout", "total energy")
@@ -212,10 +210,10 @@ class FoldX:
                          "conditions": list(_CONDITIONS), "build_options": list(_BUILD)}
 
     def _command(self, folder, source, cwd, command, options):
-        """执行 FoldX 子命令并在输出目录记录命令行和合并日志。
+        """执行 FoldX 子命令并保存实际使用的参数。
 
         Args:
-            folder: 结果、命令记录和日志的目录。
+            folder: 保存原始计算结果和命令参数的目录。
             source: 输入 PDB 文件所在的目录。
             cwd: FoldX 的工作目录。
             command: FoldX 子命令名。
@@ -224,9 +222,8 @@ class FoldX:
         args = [str(self.executable), f"--command={command}", f"--pdb-dir={_relative(source, cwd)}/",
                 f"--output-dir={_relative(folder, cwd)}/", *_CONDITIONS, *options]
         (folder / f"{command}.json").write_text(json.dumps({"cwd": str(cwd), "args": args}, indent=2))
-        with (folder / f"{command}.log").open("wb") as log:
-            # A partial batch can contain valid pairs. Read the artifacts it produced.
-            subprocess.run(args, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+        # A partial batch can contain valid pairs. Read the artifacts it produced.
+        subprocess.run(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
     def repair(self, folder: Path) -> Path | None:
         """修复分支目录下的 input.pdb，并记录所用资源文件的摘要。
@@ -305,10 +302,10 @@ class FoldX:
         mutations.write_text(substitution + ";\n", encoding="ascii")
         self._command(folder, repaired.parent, cwd, "BuildModel",
                       [f"--pdb={repaired.name}", f"--mutant-file={_relative(mutations, cwd)}", *_BUILD])
+        listed = (folder / f"PdbList_{repaired.stem}.fxout").read_text().splitlines()
+        names = [PureWindowsPath(entry).name for entry in listed]
         if binding:
-            listed = (folder / f"PdbList_{repaired.stem}.fxout").read_text().splitlines()
-            names = [PureWindowsPath(entry).name for entry in listed]
             available = [name for name in names if (folder / name).is_file()]
             if available:
                 self._batch(folder, folder, "AnalyseComplex", available, [f"--analyseComplexChains={','.join(groups)}"])
-        return _runs(folder, repaired.stem, substitution, binding, groups, self._stability)
+        return _runs(folder, repaired.stem, substitution, binding, groups, names, self._stability)

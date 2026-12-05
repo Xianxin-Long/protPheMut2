@@ -8,12 +8,12 @@ from tempfile import TemporaryDirectory
 
 from Bio.Data.PDBData import protein_letters_3to1, residue_sasa_scales
 from Bio.PDB.Chain import Chain
+from Bio.PDB.PDBExceptions import PDBException
 from Bio.PDB.Residue import Residue
 import numpy as np
 
-from scripts.residue_mapping import read_fasta_1
 from src.utils.mutations import read_mutations
-from src.utils.struct_chains import read_chains
+from src.utils.struct_chains import read_chains, read_optional_reference
 from src.utils.struct_geometry import contact_features
 from src.utils.struct_surface import residue_asa, residue_dssp, write_cif_inputs
 
@@ -36,10 +36,12 @@ def _mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
     mapped = {}
     with open(path, newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
-            if row["struct_resnum"]:
-                residue_id = (" ", int(row["struct_resnum"]), row["insertion_code"].strip() or " ")
-                if residue_id in target:
-                    mapped[int(row["ref_pos"])] = target[residue_id]
+            try:
+                number = int(row["struct_resnum"])
+                insertion = (row["insertion_code"] or "").strip() or " "
+                mapped[int(row["ref_pos"])] = target[" ", number, insertion]
+            except (KeyError, ValueError, TypeError):
+                continue
     return mapped
 
 
@@ -96,7 +98,7 @@ class StructEncoder:
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
         self.chain_a = chain_a
         self.chain_b = chain_b
-        self.reference = read_fasta_1(reference_fasta) if reference_fasta is not None else None
+        self.reference = read_optional_reference(reference_fasta)
         self.low_confidence_sites = set(low_confidence_sites)
         self.interface_reliable = interface_reliable
         self.read_mutations(path)
@@ -116,14 +118,17 @@ class StructEncoder:
             以（参考位置，野生型氨基酸）为键、以 S01–S06 字典为值的映射。
             缺少结构或映射文件以及没有合格位点时返回空字典。
         """
-        if any(path is None or not path.is_file() for path in (self.pdb_path, self.mapping_path)):
+        if self.pdb_path is None or self.mapping_path is None:
             return {}
         chain_b = self.chain_b if self.interface_reliable and self.chain_b != self.chain_a else None
-        target, partner = read_chains(self.pdb_path, self.chain_a, chain_b)
-        mapped = _mapped_residues(self.mapping_path, target)
+        try:
+            target, partner = read_chains(self.pdb_path, self.chain_a, chain_b)
+            mapped = _mapped_residues(self.mapping_path, target)
+        except (OSError, PDBException, ValueError, KeyError, StopIteration):
+            return {}
         requested = {(r["position"], r["wt"]) for r in self.mutations}
         positions = {
-            pos for pos, wt in requested
+            pos: wt for pos, wt in requested
             if pos in mapped and pos not in self.low_confidence_sites
             and protein_letters_3to1[mapped[pos].resname] == wt
             and (self.reference is None or self.reference[pos - 1:pos] == wt)
@@ -131,7 +136,7 @@ class StructEncoder:
         if not positions:
             return {}
 
-        geometry = contact_features(mapped, partner, positions)
+        geometry = contact_features(mapped, partner, positions.keys())
         with TemporaryDirectory() as directory:
             folder = Path(directory)
             tool_ids = write_cif_inputs(folder, target, partner)
@@ -140,9 +145,8 @@ class StructEncoder:
             asa_ab = _run_surface(residue_asa, folder / "AB.cif") if partner else {}
 
         sites = {}
-        for position in positions:
+        for position, wt in positions.items():
             residue = mapped[position]
-            wt = protein_letters_3to1[residue.resname]
             key = tool_ids[residue.id[1], residue.id[2].strip()]
             intra, distance, cross = geometry[position]
             area = asa_a.get(key, np.nan)

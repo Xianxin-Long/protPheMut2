@@ -72,12 +72,12 @@ def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
 
     Returns:
         从临时残基标识（编号、空插入码）到绝对面积的字典。RSA 输出的面积
-        单位为 Å²，保留两位小数。
+        单位为 Å²，保留两位小数。版本不符时返回空字典。
 
     Raises:
         FileNotFoundError: 找不到 FreeSASA 可执行文件。
         subprocess.CalledProcessError: FreeSASA 执行失败。
-        ValueError: RSA 输出未包含预期的 FreeSASA 2.1.2 标识，或数值字段无效。
+        ValueError: RSA 输出中的数值字段无效。
     """
     bundled = _TOOLS / "freesasa" / "bin" / "freesasa.exe"
     executable = bundled if os.name == "nt" and bundled.is_file() else "freesasa"
@@ -88,7 +88,7 @@ def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
     ).stdout
     lines = output.splitlines()
     if "REM  FreeSASA 2.1.2" not in lines:
-        raise ValueError("Expected RSA output from FreeSASA 2.1.2")
+        return {}
     # mmCIF author numbers are unpadded; our temporary IDs have no insertion.
     areas = {}
     for line in lines:
@@ -123,12 +123,12 @@ def residue_dssp(cif_path: Path, chain_id: str) -> dict[tuple[int, str], str]:
 
     Returns:
         临时残基标识（编号、空插入码）到 helix、strand 或 coil 的映射。
-        DSSP 标记为问号的残基不进入映射。
+        DSSP 标记为问号的残基不进入映射。版本不符时返回空字典。
 
     Raises:
         FileNotFoundError: 找不到 mkdssp 可执行文件。
         subprocess.CalledProcessError: mkdssp 执行失败。
-        ValueError: 输出缺少预期的 DSSP 4.6.1 版本，或残基编号无法解析。
+        ValueError: 输出中的残基编号无法解析。
     """
     chemistry = _TOOLS / "chemistry"
     bundled = chemistry / "Library" / "bin" / "mkdssp.exe"
@@ -146,7 +146,7 @@ def residue_dssp(cif_path: Path, chain_id: str) -> dict[tuple[int, str], str]:
     result = MMCIF2Dict(StringIO(output))
     versions = dict(zip(result.get("_software.name", []), result.get("_software.version", [])))
     if versions.get("DSSP") != "4.6.1":
-        raise ValueError("Expected mmCIF output from mkdssp 4.6.1")
+        return {}
     rows = zip(
         result.get("_dssp_struct_summary.label_asym_id", []),
         result.get("_dssp_struct_summary.label_seq_id", []),

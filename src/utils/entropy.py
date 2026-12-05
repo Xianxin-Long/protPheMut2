@@ -19,10 +19,7 @@ def pair_identity(seq_a: np.ndarray, seq_b: np.ndarray) -> float:
     Returns:
         The fraction of compared positions containing matching standard amino
         acids. A gap or unknown residue in only one sequence counts as a
-        mismatch.
-
-    Raises:
-        ZeroDivisionError: If neither sequence contains a standard amino acid.
+        mismatch. Returns NaN when neither sequence has a standard amino acid.
     """
     valid_a = seq_a < 20
     valid_b = seq_b < 20
@@ -33,7 +30,7 @@ def pair_identity(seq_a: np.ndarray, seq_b: np.ndarray) -> float:
     n_compared = np.count_nonzero(compared)
     n_matched = np.count_nonzero(matched)
 
-    return n_matched / n_compared
+    return n_matched / n_compared if n_compared else np.nan
 
 
 @numba.njit
@@ -52,9 +49,6 @@ def calculate_sequence_weights(
     Returns:
         A float array of shape (n_sequences,) containing one divided by each
         sequence's neighbor count. Each sequence counts as its own neighbor.
-
-    Raises:
-        ZeroDivisionError: If a compared pair has no standard amino acids.
     """
     n_sequences = encoded_msa.shape[0]
     neighbor_counts = np.ones(n_sequences, dtype=np.int64)
@@ -120,8 +114,6 @@ def calculate_site_entropy(
 
     Raises:
         ValueError: If supplied weights do not have shape (n_sequences,).
-        ZeroDivisionError: If sequence weighting compares a pair with no
-            standard amino acids and weights were not supplied.
     """
     if weights is None:
         weights = calculate_sequence_weights(encoded_msa)
@@ -129,24 +121,12 @@ def calculate_site_entropy(
         weights = np.asarray(weights, dtype=np.float64)
         if weights.shape != (encoded_msa.shape[0],):
             raise ValueError("weights must have shape (n_sequences,)")
-    n_positions = encoded_msa.shape[1]
     counts = _calculate_weighted_counts(encoded_msa, weights)
-
-    frequencies = np.full((n_positions, 20), np.nan, dtype=np.float64)
-    for j in range(n_positions):
-        total_weight = counts[j].sum()
+    entropies = np.full(len(counts), np.nan)
+    for j, site_counts in enumerate(counts):
+        total_weight = site_counts.sum()
         if total_weight > 0:
-            frequencies[j] = counts[j] / total_weight
-
-    entropies = np.full(n_positions, np.nan, dtype=np.float64)
-
-    for j in range(n_positions):
-        site_frequencies = frequencies[j]
-        if np.isnan(site_frequencies).any():
-            continue
-        # Zero-probability terms contribute zero without evaluating log(0).
-        positive_frequencies = site_frequencies[site_frequencies > 0]
-        entropy = -np.sum(positive_frequencies * np.log(positive_frequencies))
-        entropies[j] = entropy / np.log(20)
+            frequencies = site_counts[site_counts > 0] / total_weight
+            entropies[j] = -np.sum(frequencies * np.log(frequencies)) / np.log(20)
 
     return entropies, counts

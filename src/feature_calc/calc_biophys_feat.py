@@ -1,5 +1,7 @@
 """按输入突变的顺序计算 P01–P06 生物物理性质差值。"""
 
+from math import nan
+
 from src.utils.mutations import read_mutations
 
 
@@ -24,37 +26,20 @@ SIDE_CHAIN_VOLUME = {
 }
 
 # Simplified side-chain charge: D/E = -1, K/R = +1, all others (including H) = 0.
-CHARGE = {
-    "A": 0.0, "C": 0.0, "D": -1.0, "E": -1.0,
-    "F": 0.0, "G": 0.0, "H":  0.0, "I":  0.0,
-    "K": 1.0, "L": 0.0, "M":  0.0, "N":  0.0,
-    "P": 0.0, "Q": 0.0, "R":  1.0, "S":  0.0,
-    "T": 0.0, "V": 0.0, "W":  0.0, "Y":  0.0,
-}
+CHARGE = dict.fromkeys(HYDROPHOBICITY, 0.0) | {"D": -1.0, "E": -1.0, "K": 1.0, "R": 1.0}
 
 # Feature convention: only F/W/Y count as aromatic; H is excluded.
-AROMATICITY = {
-    "A": 0.0, "C": 0.0, "D": 0.0, "E": 0.0,
-    "F": 1.0, "G": 0.0, "H": 0.0, "I": 0.0,
-    "K": 0.0, "L": 0.0, "M": 0.0, "N": 0.0,
-    "P": 0.0, "Q": 0.0, "R": 0.0, "S": 0.0,
-    "T": 0.0, "V": 0.0, "W": 1.0, "Y": 1.0,
-}
+AROMATICITY = {aa: float(aa in "FWY") for aa in HYDROPHOBICITY}
+PRO = {aa: float(aa == "P") for aa in HYDROPHOBICITY}
+GLY = {aa: float(aa == "G") for aa in HYDROPHOBICITY}
 
-PRO = {
-    "A": 0.0, "C": 0.0, "D": 0.0, "E": 0.0,
-    "F": 0.0, "G": 0.0, "H": 0.0, "I": 0.0,
-    "K": 0.0, "L": 0.0, "M": 0.0, "N": 0.0,
-    "P": 1.0, "Q": 0.0, "R": 0.0, "S": 0.0,
-    "T": 0.0, "V": 0.0, "W": 0.0, "Y": 0.0,
-}
-
-GLY = {
-    "A": 0.0, "C": 0.0, "D": 0.0, "E": 0.0,
-    "F": 0.0, "G": 1.0, "H": 0.0, "I": 0.0,
-    "K": 0.0, "L": 0.0, "M": 0.0, "N": 0.0,
-    "P": 0.0, "Q": 0.0, "R": 0.0, "S": 0.0,
-    "T": 0.0, "V": 0.0, "W": 0.0, "Y": 0.0,
+_SCALES = {
+    "P01": HYDROPHOBICITY,
+    "P02": SIDE_CHAIN_VOLUME,
+    "P03": CHARGE,
+    "P04": AROMATICITY,
+    "P05": PRO,
+    "P06": GLY,
 }
 
 
@@ -67,7 +52,6 @@ class BiophysEncoder:
         Args:
             path: 突变文件路径，每行包含一个标识符和一个形如 A42V 的替换。
         """
-        self.mutations = []
         self.read_mutations(path)
 
     def read_mutations(self, path: str) -> None:
@@ -93,18 +77,11 @@ class BiophysEncoder:
         P01 is Kyte-Doolittle hydropathy; P02 is Krigbaum-Komoriya side-chain
         volume; P03 is simplified charge; P04 is the F/W/Y aromatic indicator.
         P05 and P06 are Pro and Gly indicators, respectively: introduction is
-        +1, removal is -1, and no change is 0. Inputs are assumed to contain
-        standard uppercase amino-acid codes.
-
-        Raises:
-            KeyError: If either residue is outside the 20 standard amino acids.
+        +1, removal is -1, and no change is 0. A residue absent from a scale
+        gives NaN for that feature.
         """
         for record in self.mutations:
             mut = record["mut"]
             wt = record["wt"]
-            record["P01"] = HYDROPHOBICITY[mut] - HYDROPHOBICITY[wt]
-            record["P02"] = SIDE_CHAIN_VOLUME[mut] - SIDE_CHAIN_VOLUME[wt]
-            record["P03"] = CHARGE[mut] - CHARGE[wt]
-            record["P04"] = AROMATICITY[mut] - AROMATICITY[wt]
-            record["P05"] = PRO[mut] - PRO[wt]
-            record["P06"] = GLY[mut] - GLY[wt]
+            for feature, scale in _SCALES.items():
+                record[feature] = scale.get(mut, nan) - scale.get(wt, nan)

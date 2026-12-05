@@ -9,6 +9,7 @@ import dataclasses
 import numpy as np
 from src.utils import direct_coupling_analysis as dca
 from src.utils import entropy, log_likelihood_ratio
+from src.utils.mutations import read_mutations
 
 
 _AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
@@ -49,6 +50,24 @@ class EncodedMSA:
     chain_slices: tuple[tuple[int, int], ...]
     reference_positions: np.ndarray | None = None
 
+    def has_chain_layout(self, n_chains: int) -> bool:
+        """检查指定数目的非空链是否连续覆盖整份比对。
+
+        Args:
+            n_chains: 该特征所需的链数，链内为一条，跨链为两条。
+
+        Returns:
+            链的起止列与比对宽度相符时为 True。
+        """
+        if len(self.chain_slices) != n_chains:
+            return False
+        end = 0
+        for bounds in self.chain_slices:
+            if len(bounds) != 2 or bounds[0] != end or bounds[1] <= end:
+                return False
+            end = bounds[1]
+        return end == self.encoded_msa.shape[1]
+
 
 class MSAParser:
     """Reads a ColabFold A3M alignment and identifies its chain boundaries.
@@ -67,10 +86,6 @@ class MSAParser:
         Args:
             path: Path to an A3M file containing chain-length metadata.
         """
-        self.chain_lengths = None
-        self.headers = []
-        self.aligned_sequences = []
-        self.chain_slices = []
         self.read_a3m(path)
         self.calc_chain_slices()
 
@@ -191,22 +206,24 @@ class MSAEncoder:
 
         Only the 20 standard amino acids count toward coverage. Each chain
         slice must have positive length. Headers retain their sequence order.
+        If the reference row fails, the filtered alignment is empty.
 
         Args:
             min_coverage: Minimum fraction of standard amino acids per chain.
         """
         kept_headers = []
         kept_sequences = []
-        for header, sequence in zip(self.headers, self.aligned_sequences):
-            coverages = []
-            for start, end in self.chain_slices:
-                segment = sequence[start:end]
-                n_valid = sum(residue in _AMINO_ACIDS for residue in segment)
-                coverage = n_valid / (end - start)
-                coverages.append(coverage)
+        for index, (header, sequence) in enumerate(zip(self.headers, self.aligned_sequences)):
+            coverages = (
+                sum(aa in _AMINO_ACIDS for aa in sequence[start:end]) / (end - start)
+                if end > start else np.nan
+                for start, end in self.chain_slices
+            )
             if all(coverage >= min_coverage for coverage in coverages):
                 kept_headers.append(header)
                 kept_sequences.append(sequence)
+            elif index == 0:
+                break
 
         self.headers = kept_headers
         self.aligned_sequences = kept_sequences
@@ -221,19 +238,16 @@ class MSAEncoder:
         Returns:
             An EncodedMSA with uint8 residue codes and the current chain
             boundaries. Standard amino acids use codes 0 through 19 in
-            alphabetical order, gaps use 20, and X uses 21.
+            alphabetical order, gaps use 20, and unknown residues use 21.
 
         Raises:
-            KeyError: If a sequence contains an unsupported residue symbol.
             ValueError: If the aligned sequences have different lengths.
         """
         residue_to_code = {
             residue: index for index, residue in enumerate(_AMINO_ACIDS)
         }
         residue_to_code["-"] = 20
-        residue_to_code["X"] = 21
-
-        rows = [[residue_to_code[aa] for aa in sequence] for sequence in self.aligned_sequences]
+        rows = [[residue_to_code.get(aa, 21) for aa in seq] for seq in self.aligned_sequences]
         width = sum(end - start for start, end in self.chain_slices)
         return EncodedMSA(
             encoded_msa=np.array(rows, dtype=np.uint8).reshape(len(rows), width),
@@ -293,9 +307,8 @@ class EvolEncoder:
         Raises:
             ValueError: If both msa and paired_msa supply a paired alignment.
         """
-        self.mutations = []
         self.read_mutations(path)
-        if msa is not None and len(msa.chain_slices) == 2:
+        if msa is not None and msa.has_chain_layout(2):
             if paired_msa is not None:
                 raise ValueError("Pass the independent A alignment as msa and A|B as paired_msa")
             paired_msa, msa = msa, None
@@ -319,21 +332,7 @@ class EvolEncoder:
             ValueError: If a line does not have two fields or its mutation
                 position cannot be parsed as an integer.
         """
-        with open(path) as mutation_file:
-            lines = list(mutation_file)
-
-        self.mutations = []
-        for line in lines:
-            _, mutation = line.split()
-            wild_type = mutation[0]
-            position = int(mutation[1:-1])
-            mutant = mutation[-1]
-            self.mutations.append({
-                "mutation": mutation,
-                "wt": wild_type,
-                "position": position,
-                "mut": mutant,
-            })
+        self.mutations = read_mutations(path)
 
     def encode(self) -> None:
         """Write A entropy, substitution log ratio, intra-A DCA and A|B DCA.
@@ -344,11 +343,10 @@ class EvolEncoder:
         """
         a_columns = {}
         self.intra_dca = None
-        if self.msa is not None:
-            (a_slice,) = self.msa.chain_slices
+        if self.msa is not None and self.msa.has_chain_layout(1):
             a = self.msa.encoded_msa
             self.intra_dca = dca.calculate_intra_chain_dca(
-                a, a_slice[1] - a_slice[0],
+                a,
                 reference_positions=self.msa.reference_positions,
                 settings=self.dca_settings,
             )
@@ -358,17 +356,15 @@ class EvolEncoder:
                 # their original weighting if DCA collapsed duplicate rows.
                 weights = self.intra_dca.weights
                 if len(weights) != len(a):
-                    a = a[(a < 20).any(axis=1)]
                     weights = None
                 site_entropies, counts = entropy.calculate_site_entropy(a, weights=weights)
 
         cross_scores = {}
         self.cross_dca = None
-        if self.is_complex and self.paired_msa is not None:
-            paired = self.paired_msa
-            (a_start, a_end), _ = paired.chain_slices
+        paired = self.paired_msa
+        if self.is_complex and paired is not None and paired.has_chain_layout(2):
             self.cross_dca = dca.calculate_cross_chain_dca(
-                paired.encoded_msa, a_end - a_start,
+                paired.encoded_msa, paired.chain_slices[0][1],
                 verified_pairs=self.verified_pairs,
                 reference_positions=paired.reference_positions,
                 settings=self.dca_settings,

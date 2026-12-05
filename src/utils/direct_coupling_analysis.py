@@ -66,19 +66,18 @@ class DCAResult:
     Attributes:
         scope: 拟合范围，A 表示链内比对，A|B 表示双链拼接比对。
         settings: 此次拟合使用的参数和质量阈值。
-        reference_positions: 所有原始比对列对应的链内参考位置。截短或不连续的
-            构建体需在调用时提供其完整参考映射。
+        reference_positions: 所有原始比对列对应的链内参考位置。显式映射无效时为空数组。
+            截短或不连续的构建体需在调用时提供其完整参考映射。
         chain_length_a: 过滤前属于 A 链的列数。
         n_input: 行筛选和去重前的输入序列数。
         scores: 原始 A 链列索引（从 0 开始）到前三伙伴校正分数均值的映射，
             缺失或未通过质量检查的得分为 NaN。
-        missing_reasons: 各缺失得分对应的原因，键与 scores 一致。
         partners: 通过完整比对拟合获得的各位点前三伙伴，按校正分数降序排列。
         row_indices: 拟合所用去重序列在原始比对中的行索引。
         weights: 与 row_indices 顺序相同的序列权重。
         columns: 保留用于拟合的原始比对列索引，从 0 开始。
         coverage: 每个原始列中标准氨基酸所占的加权比例。
-        fit_status: 拟合器的状态或失败原因，未执行拟合时为初始状态。
+        iterations: 成功拟合的最后一次迭代编号，无可用记录时为 None。
         half_overlap: 两个半样本的前三伙伴交集所占比例，无法比较时为 NaN。
     """
 
@@ -88,13 +87,12 @@ class DCAResult:
     chain_length_a: int
     n_input: int
     scores: dict[int, float]
-    missing_reasons: dict[int, str]
     partners: dict[int, tuple[DCAPartner, ...]] = field(default_factory=dict)
     row_indices: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
     weights: np.ndarray = field(default_factory=lambda: np.empty(0))
     columns: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
     coverage: np.ndarray = field(default_factory=lambda: np.empty(0))
-    fit_status: str = "not fitted"
+    iterations: int | None = None
     half_overlap: dict[int, float] = field(default_factory=dict)
 
     @property
@@ -108,7 +106,7 @@ class DCAResult:
         return self.n_eff / len(self.columns) if self.columns.size else np.nan
 
 
-def _read_pair_norms(model_path, length, weights, q, fit_status):
+def _read_pair_norms(model_path, length, weights, q):
     """从 plmc v2 的 float32 模型中提取零和规范下的位点对耦合范数。
 
     Args:
@@ -116,18 +114,16 @@ def _read_pair_norms(model_path, length, weights, q, fit_status):
         length: 拟合比对的列数。
         weights: 拟合输入的序列权重，用其倒数核验模型中保存的邻居数。
         q: 字母表中的状态数，含缺口状态。
-        fit_status: 通过文件大小和权重校验后返回的优化状态。
 
     Returns:
-        二元组，含对称的 Frobenius 范数矩阵和状态字符串。文件缺失、大小
-        不符或模型权重不匹配时，矩阵为 None，状态字符串给出原因。
+        对称的 Frobenius 范数矩阵。模型缺失、大小不符或权重不匹配时返回 None。
     """
     # Header and alphabet, row weights, query and site map, fields, then
     # two upper triangles of float32 blocks (pair frequencies followed by J).
     triangle_bytes = length * (length - 1) // 2 * q * q * 4
     expected_size = 40 + q + 4 * len(weights) + length * (5 + 8 * q) + 2 * triangle_bytes
     if not model_path.is_file() or model_path.stat().st_size != expected_size:
-        return None, "plmc_invalid_model_size"
+        return None
 
     with model_path.open("rb") as model:
         # Some Windows plmc builds misread supplied weights. Check the actual
@@ -135,7 +131,7 @@ def _read_pair_norms(model_path, length, weights, q, fit_status):
         model.seek(40 + q)
         neighbors = np.fromfile(model, np.float32, count=len(weights))
         if not np.allclose(neighbors, 1.0 / weights, rtol=1e-5):
-            return None, "plmc_weight_mismatch"
+            return None
         model.seek(-triangle_bytes, os.SEEK_END)
         scores = np.zeros((length, length), dtype=np.float64)
         for i in range(length - 1):
@@ -147,7 +143,7 @@ def _read_pair_norms(model_path, length, weights, q, fit_status):
             blocks -= blocks.mean(axis=2, keepdims=True)
             norms = np.linalg.norm(blocks, axis=(1, 2))
             scores[i, i + 1:] = scores[i + 1:, i] = norms
-    return scores, fit_status
+    return scores
 
 
 def _fit_plmc(
@@ -159,7 +155,7 @@ def _fit_plmc(
     lambda_j: float,
     max_iterations: int,
     num_threads: int,
-) -> tuple[np.ndarray | None, str]:
+) -> tuple[np.ndarray, int | None] | None:
     """拟合加权的 21 状态 Potts 模型并读取零和规范下的耦合范数。
 
     Args:
@@ -173,8 +169,8 @@ def _fit_plmc(
         num_threads: 分配给 plmc 的 OpenMP 线程数。
 
     Returns:
-        二元组，含对称的耦合范数矩阵和收敛状态。程序启动、优化或模型文件
-        校验失败时返回 None 和失败原因。
+        成功时返回对称的耦合范数矩阵和日志中最后的迭代编号（若有）。
+        程序启动、优化或模型文件校验失败时返回 None。
     """
     length = encoded_msa.shape[1]
     alphabet = b"-ACDEFGHIKLMNPQRSTVWY"
@@ -206,28 +202,23 @@ def _fit_plmc(
                 text=True, errors="replace",
                 env={**os.environ, "OMP_NUM_THREADS": str(num_threads)},
             )
-        except OSError as exc:
-            return None, f"plmc_launch_error: {exc}"
+        except OSError:
+            return None
 
+        # plmc can exit with 0 after an L-BFGS failure. Use its last optimizer status.
         lines = process.stdout.splitlines()
-        if process.returncode != 0:
-            detail = lines[-1] if lines else ""
-            return None, f"plmc_exit_{process.returncode}: {detail}"
-        # plmc also exits with 0 and writes a model after an L-BFGS failure.
-        prefix = "Gradient optimization: "
         status = next(
-            (line[len(prefix):].strip() for line in reversed(lines)
-             if line.startswith(prefix)), "missing_status",
+            (line.partition(":")[2].strip() for line in reversed(lines)
+             if line.startswith("Gradient optimization: ")), None,
         )
-        iterations = next(
-            (line.split("\t", 1)[0] for line in reversed(lines)
-             if line.split("\t", 1)[0].isdigit()), None,
-        )
-        fit_status = f"{status} (iterations={iterations})" if iterations else status
-        if status != "Minimization success":
-            return None, f"plmc_not_converged: {fit_status}"
+        if process.returncode != 0 or status != "Minimization success":
+            return None
 
-        return _read_pair_norms(model_path, length, weights, len(alphabet), fit_status)
+        raw = _read_pair_norms(model_path, length, weights, len(alphabet))
+        if raw is None:
+            return None
+        steps = (line.partition("\t")[0] for line in reversed(lines))
+        return raw, next((int(step) for step in steps if step.isdecimal()), None)
 
 
 def _reference_map(query, length_a, reference_positions):
@@ -240,16 +231,13 @@ def _reference_map(query, length_a, reference_positions):
 
     Returns:
         与 query 形状相同的参考位置数组。自动编号从 1 开始，缺口标记为 0。
-
-    Raises:
-        ValueError: 显式映射形状不符、元素类型不是整数，或标准残基的位置小于 1。
+        显式映射长度、类型或标准残基的位置无效时返回空数组。
     """
     if reference_positions is not None:
         positions = np.asarray(reference_positions)
-        if positions.shape != query.shape or not np.issubdtype(positions.dtype, np.integer):
-            raise ValueError("reference_positions must contain one integer per input column")
-        if np.any(positions[query < 20] < 1):
-            raise ValueError("Standard query residues require positive reference positions")
+        if (positions.shape != query.shape or not np.issubdtype(positions.dtype, np.integer)
+                or np.any(positions[query < 20] < 1)):
+            return np.empty(0, dtype=int)
         return positions.copy()
     # An unknown query residue consumes a reference position; an alignment gap does not.
     residues = query != 20
@@ -310,7 +298,7 @@ def _record_top3(raw, corrected, a_sites, candidates, offset, result):
         a_sites: 待评分 A 链位点在保留列中的索引。
         candidates: 候选伙伴在保留列中的索引，排序前排除位点自身。
         offset: 伙伴链在原始拼接比对中的起始列，用于换算链内列索引。
-        result: 就地更新伙伴记录、位点得分及缺失原因的对象。
+        result: 就地更新伙伴记录和位点得分的对象。
     """
     columns = result.columns
     for i in a_sites:
@@ -328,7 +316,6 @@ def _record_top3(raw, corrected, a_sites, candidates, offset, result):
             for j in chosen
         )
         result.scores[site] = float(corrected[i, chosen].mean())
-        del result.missing_reasons[site]
 
 
 def _score_model(msa, row_indices, result):
@@ -337,7 +324,7 @@ def _score_model(msa, row_indices, result):
     Args:
         msa: 以首行为参考序列的完整编码比对。
         row_indices: 本次拟合所用序列在 msa 中的原始行索引。
-        result: 就地写入筛选结果、拟合状态、位点得分及缺失原因的对象。
+        result: 就地写入筛选结果、伙伴和位点得分的对象。
     """
     settings = result.settings
     result.row_indices = row_indices
@@ -350,32 +337,23 @@ def _score_model(msa, row_indices, result):
     a_sites = np.flatnonzero(columns < length_a)
     cross_chain = result.scope == "A|B"
     partners = np.flatnonzero(columns >= length_a) if cross_chain else a_sites
-    if a_sites.size == 0:
+    if not a_sites.size or len(partners) < (3 if cross_chain else 4):
         return
-    if len(partners) < (3 if cross_chain else 4):
-        reason = "fewer than three eligible partners"
-    elif (
-        settings.min_neff_per_column is not None
-        and result.neff_per_column < settings.min_neff_per_column
-    ):
-        reason = "insufficient N_eff/L"
-    else:
-        raw, result.fit_status = _fit_plmc(
-            rows[:, columns], result.weights, plmc_path=settings.plmc_path,
-            lambda_h=settings.lambda_h, lambda_j=settings.lambda_j,
-            max_iterations=settings.max_iterations, num_threads=settings.num_threads,
-        )
-        reason = result.fit_status
-        if raw is not None:
-            corrected = _apply_dca_apc(raw)
-            if corrected is not None:
-                offset = length_a if cross_chain else 0
-                _record_top3(raw, corrected, a_sites, partners, offset, result)
-                return
-            reason = "near-zero or nonfinite APC denominator"
+    min_depth = settings.min_neff_per_column
+    if min_depth is not None and result.neff_per_column < min_depth:
+        return
 
-    for site in columns[a_sites]:
-        result.missing_reasons[int(site)] = reason
+    fit = _fit_plmc(
+        rows[:, columns], result.weights, plmc_path=settings.plmc_path,
+        lambda_h=settings.lambda_h, lambda_j=settings.lambda_j,
+        max_iterations=settings.max_iterations, num_threads=settings.num_threads,
+    )
+    if fit is None:
+        return
+    raw, result.iterations = fit
+    corrected = _apply_dca_apc(raw)
+    if corrected is not None:
+        _record_top3(raw, corrected, a_sites, partners, length_a if cross_chain else 0, result)
 
 
 def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference_positions, settings):
@@ -386,15 +364,13 @@ def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference
         length_a: 原始比对中属于 A 链的前导列数。
         scope: A 表示仅拟合 A 链，A|B 表示拟合经验证的双链配对比对。
         verified_pairs: 跨链模式中按输入行序提供的配对验证布尔掩码。
-            为 None 时跨链得分记为缺失。
+            缺少逐行布尔验证时，各位点跨链得分均为 NaN。
         reference_positions: 按输入列顺序给出的链内参考位置，或 None 以自动编号。
         settings: plmc 参数、深度阈值和半样本稳定性检查设置。
 
     Returns:
-        含原始 A 链各列得分、缺失原因、伙伴和质量信息的 DCAResult。
-
-    Raises:
-        ValueError: 参考位置映射无效，或跨链验证掩码的形状或类型不符。
+        DCAResult 中保留原始 A 链各列的得分、伙伴和质量信息。
+        无法建立输入列的参考坐标时，所有得分为 NaN。
     """
     msa = np.asarray(encoded_msa)
     n_rows, length = msa.shape
@@ -411,22 +387,19 @@ def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference
             scope=scope, settings=settings, reference_positions=positions,
             chain_length_a=length_a, n_input=n_rows,
             scores=dict.fromkeys(range(length_a), np.nan),
-            missing_reasons=dict.fromkeys(range(length_a), "ineligible A column"),
         )
 
     result = empty_result()
+    if not n_rows or not positions.size:
+        return result
     msa = np.minimum(msa, 20).astype(np.uint8, copy=False)
     valid_rows = (msa[:, :length_a] < 20).any(axis=1)
     if scope == "A|B":
-        if verified_pairs is None:
-            result.missing_reasons = dict.fromkeys(result.scores, "unverified pairing")
-            return result
         verified = np.asarray(verified_pairs)
         if verified.shape != (n_rows,) or verified.dtype != bool:
-            raise ValueError("verified_pairs must be a boolean mask in alignment row order")
+            return result
         valid_rows &= verified & (msa[:, length_a:] < 20).any(axis=1)
-    if not n_rows or not valid_rows[0]:
-        result.missing_reasons = dict.fromkeys(result.scores, "missing or unverified query")
+    if not valid_rows[0]:
         return result
 
     # Keep the first representative and original ordering, including the query.
@@ -451,7 +424,6 @@ def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference
             if overlap >= settings.min_half_overlap:
                 continue
             result.scores[site] = np.nan
-            result.missing_reasons[site] = "split-half top-3 stability failed"
     return result
 
 
@@ -473,9 +445,10 @@ def calculate_intra_chain_dca(
 
     Returns:
         含 A 链位点得分和伙伴的 DCAResult。得分无量纲，同一位点的替换共享该值。
+        显式参考映射无效时，各位点得分为 NaN。
 
     Raises:
-        ValueError: 提供的 A 链长度与比对宽度不一致，或参考位置映射无效。
+        ValueError: 提供的 A 链长度与比对宽度不一致。
     """
     length = encoded_msa.shape[1]
     if chain_length_a is not None and chain_length_a != length:
@@ -504,10 +477,11 @@ def calculate_cross_chain_dca(
 
     Returns:
         含各 A 链位点得分和 B 链伙伴的 DCAResult。先对所有保留列做 APC 校正，
-        再选择 B 链伙伴。缺少验证掩码或已验证的参考行时，各位点得分为 NaN。
+        再选择 B 链伙伴。显式参考映射无效、配对验证掩码不可用或参考行未验证时，
+        各位点得分为 NaN。
 
     Raises:
-        ValueError: 链的分界未给两条链各留至少一列、验证掩码格式错误或参考映射无效。
+        ValueError: 链的分界未给两条链各留至少一列。
     """
     if not 0 < chain_length_a < encoded_msa.shape[1]:
         raise ValueError("A paired alignment must contain columns for both A and B")

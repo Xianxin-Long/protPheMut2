@@ -12,6 +12,7 @@ from Bio.PDB.Chain import Chain
 from Bio.PDB.ic_data import residue_atom_bond_state
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from Bio.PDB.Model import Model
+from Bio.PDB.PDBExceptions import PDBConstructionException
 
 from src.utils.struct_chains import _protein_chain
 
@@ -66,7 +67,7 @@ def _source_notes(path, is_cif):
             if line.startswith(("COMPND", "SEQADV", "MODRES", "EXPDTA", "DBREF", "TITLE ")):
                 notes.append(line.rstrip())
             elif line.startswith("ATOM  "):
-                previous = (line[21], int(line[22:26]), line[26].strip())
+                previous = (line[21:22], int(line[22:26]), line[26:27].strip())
             elif line.startswith("TER") and previous is not None:
                 ends.add(previous)
     return notes, ends
@@ -117,18 +118,20 @@ def prepare_structure(
 
     Returns:
         已映射参考位点到残基记录的字典、两组工具链名字符串以及结构元数据。
-        源结构缺失时前两项分别为空字典和两个空字符串。
+        源结构缺失或无法解析时前两项分别为空字典和两个空字符串。
     """
-    if pdb_path is None or not pdb_path.is_file():
-        context = {"source_structure": str(pdb_path) if pdb_path else None}
-        return {}, ("", ""), context
+    if pdb_path is None:
+        return {}, ("", ""), {"source_structure": None}
+    is_cif = pdb_path.suffix.lower() in {".cif", ".mmcif"}
+    parser = MMCIFParser(QUIET=True) if is_cif else PDBParser(QUIET=True)
+    try:
+        model = next(parser.get_structure("wt", pdb_path).get_models())
+        notes, ends = _source_notes(pdb_path, is_cif)
+    except (OSError, ValueError, KeyError, StopIteration, PDBConstructionException):
+        return {}, ("", ""), {"source_structure": str(pdb_path)}
 
     chain_ids = dict(zip(group_a + group_b, _TOOL_CHAINS))
     groups = tuple("".join(chain_ids[ch] for ch in group) for group in (group_a, group_b))
-    is_cif = pdb_path.suffix.lower() in {".cif", ".mmcif"}
-    parser = MMCIFParser(QUIET=True) if is_cif else PDBParser(QUIET=True)
-    model = next(parser.get_structure("wt", pdb_path).get_models())
-    notes, ends = _source_notes(pdb_path, is_cif)
     removed = [{"author_chain": ch.id, "author_number": res.id[1],
                 "insertion_code": res.id[2].strip(), "name": res.resname}
                for ch in model for res in ch
@@ -172,15 +175,18 @@ def prepare_structure(
                   if r["author_chain"] == group_a[0]}
         with mapping_path.open(newline="", encoding="utf-8") as handle:
             for entry in csv.DictReader(handle):
-                pos = int(entry["ref_pos"])
-                number, insertion = entry["struct_resnum"], entry["insertion_code"].strip()
-                row = target.get((int(number), insertion)) if number else None
-                if row is None:
+                position = entry.get("ref_pos")
+                number = entry.get("struct_resnum")
+                insertion = (entry.get("insertion_code") or "").strip()
+                try:
+                    pos = int(position)
+                    row = target[int(number), insertion]
+                except (KeyError, TypeError, ValueError):
                     rows.append({"author_chain": group_a[0], "author_number": number,
-                                 "insertion_code": insertion, "ref_pos": pos})
-                else:
-                    row["ref_pos"] = pos
-                    sites[pos] = row
+                                 "insertion_code": insertion, "ref_pos": position})
+                    continue
+                row["ref_pos"] = pos
+                sites[pos] = row
     with (folder / context["residue_mapping"]).open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=_MAP_FIELDS)
         writer.writeheader()
