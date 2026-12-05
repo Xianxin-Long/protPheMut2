@@ -1,6 +1,7 @@
 """为结构特征计算选取已观测到的蛋白质重原子。"""
 
 from collections import defaultdict
+import csv
 from pathlib import Path
 
 from Bio.Data.PDBData import protein_letters_3to1
@@ -12,6 +13,28 @@ from Bio.PDB.Residue import Residue
 import numpy as np
 
 from scripts.residue_mapping import read_fasta_1
+
+
+def mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
+    """Map reference positions to observed residues by author number and insertion code.
+
+    Args:
+        path: Mapping CSV produced by residue_mapping.py.
+        target: Target chain with the original author residue numbers.
+
+    Returns:
+        Observed target-chain residues keyed by one-based reference position.
+    """
+    mapped = {}
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            try:
+                number = int(row["struct_resnum"])
+                insertion = (row["insertion_code"] or "").strip() or " "
+                mapped[int(row["ref_pos"])] = target[" ", number, insertion]
+            except (KeyError, ValueError, TypeError):
+                continue
+    return mapped
 
 
 def read_optional_reference(path: str | Path | None) -> str | None:

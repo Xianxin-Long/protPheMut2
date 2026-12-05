@@ -1,19 +1,16 @@
 """Encode S01–S06 on the observed coordinates of one WT structure."""
 
 from collections.abc import Collection
-import csv
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
 from Bio.Data.PDBData import protein_letters_3to1, residue_sasa_scales
-from Bio.PDB.Chain import Chain
 from Bio.PDB.PDBExceptions import PDBException
-from Bio.PDB.Residue import Residue
 import numpy as np
 
 from src.utils.mutations import read_mutations
-from src.utils.struct_chains import read_chains, read_optional_reference
+from src.utils.struct_chains import mapped_residues, read_chains, read_optional_reference
 from src.utils.struct_geometry import contact_features
 from src.utils.struct_surface import residue_asa, residue_dssp, write_cif_inputs
 
@@ -21,28 +18,6 @@ from src.utils.struct_surface import residue_asa, residue_dssp, write_cif_inputs
 _FEATURES = ("S01", "S02", "S03", "S04", "S05", "S06")
 # Tien et al. (2013), theoretical maxima in Å², called Wilke by Biopython.
 _MAX_ASA = residue_sasa_scales["Wilke"]
-
-
-def _mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
-    """按作者残基编号和插入码，将参考位点与目标链的观测残基关联。
-
-    Args:
-        path: residue_mapping.py 生成的映射 CSV 路径。
-        target: 保留作者残基编号的目标链。
-
-    Returns:
-        从 1 开始的参考位置到链中实际观测残基的映射。
-    """
-    mapped = {}
-    with open(path, newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            try:
-                number = int(row["struct_resnum"])
-                insertion = (row["insertion_code"] or "").strip() or " "
-                mapped[int(row["ref_pos"])] = target[" ", number, insertion]
-            except (KeyError, ValueError, TypeError):
-                continue
-    return mapped
 
 
 def _run_surface(tool, path):
@@ -123,7 +98,7 @@ class StructEncoder:
         chain_b = self.chain_b if self.interface_reliable and self.chain_b != self.chain_a else None
         try:
             target, partner = read_chains(self.pdb_path, self.chain_a, chain_b)
-            mapped = _mapped_residues(self.mapping_path, target)
+            mapped = mapped_residues(self.mapping_path, target)
         except (OSError, PDBException, ValueError, KeyError, StopIteration):
             return {}
         requested = {(r["position"], r["wt"]) for r in self.mutations}
