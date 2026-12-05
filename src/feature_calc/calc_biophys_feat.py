@@ -1,3 +1,5 @@
+"""按输入突变的顺序计算 P01–P06 生物物理性质差值。"""
+
 from src.utils.mutations import read_mutations
 
 
@@ -60,6 +62,11 @@ class BiophysEncoder:
     """Adds mutant-minus-wild-type biophysical features to mutation records."""
 
     def __init__(self, path: str) -> None:
+        """载入待编码的单氨基酸替换记录。
+
+        Args:
+            path: 突变文件路径，每行包含一个标识符和一个形如 A42V 的替换。
+        """
         self.mutations = []
         self.read_mutations(path)
 
@@ -88,6 +95,9 @@ class BiophysEncoder:
         P05 and P06 are Pro and Gly indicators, respectively: introduction is
         +1, removal is -1, and no change is 0. Inputs are assumed to contain
         standard uppercase amino-acid codes.
+
+        Raises:
+            KeyError: If either residue is outside the 20 standard amino acids.
         """
         for record in self.mutations:
             mut = record["mut"]

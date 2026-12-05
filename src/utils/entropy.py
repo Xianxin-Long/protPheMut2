@@ -74,7 +74,16 @@ def _calculate_weighted_counts(
     encoded_msa: np.ndarray,
     weights: np.ndarray,
 ) -> np.ndarray:
-    """Counts standard amino acids in sequence order using float64 weights."""
+    """按位点累加 20 种标准氨基酸的序列权重。
+
+    Args:
+        encoded_msa: 形状为 (序列数, 位点数) 的非负整数编码比对。
+            编码 0 至 19 对应标准氨基酸，缺口和未知残基跳过。
+        weights: 与比对各行顺序一致的一维序列权重。
+
+    Returns:
+        形状为 (位点数, 20) 的 float64 数组，行对应位点，列对应氨基酸编码。
+    """
     n_sequences, n_positions = encoded_msa.shape
     counts = np.zeros((n_positions, 20), dtype=np.float64)
     for i in range(n_sequences):

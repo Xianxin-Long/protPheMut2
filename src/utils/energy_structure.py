@@ -1,4 +1,4 @@
-"""Prepare coordinate-matched FoldX inputs and a reversible residue map."""
+"""从同一套坐标生成 FoldX 输入，并记录可回溯到原始残基的编号映射。"""
 
 import csv
 from hashlib import sha256
@@ -25,7 +25,15 @@ _MAP_FIELDS = (
 
 
 def missing_heavy_atoms(aa, atoms):
-    """Standard residue heavy atoms absent from observed or FoldX coordinates."""
+    """列出标准残基在实验坐标或 FoldX 模型中缺失的重原子。
+
+    Args:
+        aa: 氨基酸的单字母代码。
+        atoms: 坐标中已有的原子名称。
+
+    Returns:
+        按名称排序的缺失重原子列表。
+    """
     required = _BACKBONE.union(residue_atom_bond_state.get(aa, ()))
     if aa != "G":
         required.add("CB")
@@ -33,7 +41,16 @@ def missing_heavy_atoms(aa, atoms):
 
 
 def _source_notes(path, is_cif):
-    """Retain construct annotations and explicit breaks supplied by the file."""
+    """提取结构文件中的构建体注释和显式链终止记录。
+
+    Args:
+        path: 源结构文件路径。
+        is_cif: 源文件是否为 mmCIF 格式。
+
+    Returns:
+        注释和链终止位置的二元组。PDB 注释保留为原始行，终止位置用
+        作者链名、残基编号和插入码表示。mmCIF 注释按字段保存，终止位置集为空。
+    """
     if is_cif:
         data = MMCIF2Dict(path)
         notes = {key: values for key, values in data.items()
@@ -56,7 +73,16 @@ def _source_notes(path, is_cif):
 
 
 def _tool_numbers(residues, author_chain, ends):
-    """Make insertion IDs unique and leave a gap across peptide breaks."""
+    """为插入残基分配唯一工具编号，在肽链断点处保留编号间隔。
+
+    Args:
+        residues: 按结构顺序排列的非空残基序列。
+        author_chain: 这些残基所属的作者链名。
+        ends: 源文件显式标记为链末端的作者链名、编号和插入码三元组集合。
+
+    Returns:
+        与输入逐项对应的工具编号列表，以及编号不连续处前后两个残基的原始标识。
+    """
     steps, breaks = [], []
     for prev, curr in pairwise(residues):
         before = [prev.id[1], prev.id[2].strip()]
@@ -77,10 +103,21 @@ def prepare_structure(
     pdb_path: Path | None, mapping_path: Path | None, group_a: tuple[str, ...],
     group_b: tuple[str, ...], folder: Path,
 ):
-    """Select model 1 of an assembly and write A and AB before any repair.
+    """从装配体的首个模型生成残基映射和修复前的 FoldX 输入。
 
-    The first chain of group_a carries the reference mapping. Only complete
-    chain groups are exported. Each folder is a fresh run directory.
+    有参考位点成功映射时，输出 A 组首链的坐标；若指定了 B 组且两组链均
+    完整，再输出两组链的复合物坐标。映射表也保留未匹配的参考位点。
+
+    Args:
+        pdb_path: 原始 PDB 或 mmCIF 装配体路径，可为 None。
+        mapping_path: 含参考位点、结构编号及插入码的 CSV 路径，可为 None。
+        group_a: A 组的作者链名，首链用于与参考序列对齐。
+        group_b: B 组的作者链名；空元组表示没有伙伴组。
+        folder: 本次运行的输出目录，用于保存映射表及各分支的 input.pdb。
+
+    Returns:
+        已映射参考位点到残基记录的字典、两组工具链名字符串以及结构元数据。
+        源结构缺失时前两项分别为空字典和两个空字符串。
     """
     if pdb_path is None or not pdb_path.is_file():
         context = {"source_structure": str(pdb_path) if pdb_path else None}

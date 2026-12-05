@@ -18,13 +18,18 @@ from src.utils.entropy import calculate_sequence_weights
 
 @dataclass(frozen=True)
 class DCASettings:
-    """Fit and QC settings. Regularization defaults are plmc test presets.
+    """控制 plmc 拟合与质量检查。默认正则化系数来自 plmc 的测试预设。
 
-    Use positive regularization, iteration and thread counts. The research
-    plan leaves the depth and stability cutoffs to label-free QC.
-    If a cutoff is None, its check is unassessed. Setting min_half_overlap
-    enables two disjoint fits and requires that fraction of shared top-3
-    partners at each A site (0, 1/3, 2/3 or 1). A half with no score fails.
+    Attributes:
+        lambda_h: 单位点场参数的正则化系数，取正值。
+        lambda_j: 位点对耦合参数的正则化系数，取正值。
+        max_iterations: 优化器最大迭代次数，取正整数。
+        num_threads: plmc 使用的 OpenMP 线程数，取正整数。
+        plmc_path: 可执行文件路径。为 None 时优先使用项目所附程序，再从 PATH 查找。
+        min_neff_per_column: 有效序列数与保留列数之比的下限。为 None 时跳过深度检查。
+        min_half_overlap: 两个不相交半样本拟合结果中，前三伙伴需共有的最低比例。
+            为 None 时跳过此项检查，任一半样本缺少得分时该位点未通过检查。
+        split_seed: 随机划分两个半样本所用的种子。
     """
 
     lambda_h: float = 0.01
@@ -39,7 +44,14 @@ class DCASettings:
 
 @dataclass(frozen=True)
 class DCAPartner:
-    """A top-3 partner on A (intra) or B (cross), with its F and signed C."""
+    """记录前三伙伴之一的坐标与耦合分数，链内伙伴在 A 链，跨链伙伴在 B 链。
+
+    Attributes:
+        column: 伙伴在所属链过滤前比对中的列索引，从 0 开始。
+        reference_position: 伙伴在所属链参考序列中的位置，从 1 开始。
+        raw_score: 零和规范下耦合矩阵的 Frobenius 范数。
+        corrected_score: 经平均乘积校正（APC）后的有符号分数。
+    """
 
     column: int  # Zero-based column within the partner chain, before filtering.
     reference_position: int  # One-based position in the supplied reference map.
@@ -49,13 +61,25 @@ class DCAPartner:
 
 @dataclass
 class DCAResult:
-    """Scores keyed by original zero-based A column, with NA reasons and QC.
+    """保存 DCA 位点得分、伙伴坐标和拟合质量信息。
 
-    reference_positions covers all input columns, using chain-local reference
-    coordinates. columns indexes those retained for fitting; row_indices and
-    weights describe the actual, deduplicated fit input. coverage is weighted
-    amino-acid coverage per original column (1 - coverage is the gap fraction).
-    For a cropped/discontinuous construct supply its full reference mapping.
+    Attributes:
+        scope: 拟合范围，A 表示链内比对，A|B 表示双链拼接比对。
+        settings: 此次拟合使用的参数和质量阈值。
+        reference_positions: 所有原始比对列对应的链内参考位置。截短或不连续的
+            构建体需在调用时提供其完整参考映射。
+        chain_length_a: 过滤前属于 A 链的列数。
+        n_input: 行筛选和去重前的输入序列数。
+        scores: 原始 A 链列索引（从 0 开始）到前三伙伴校正分数均值的映射，
+            缺失或未通过质量检查的得分为 NaN。
+        missing_reasons: 各缺失得分对应的原因，键与 scores 一致。
+        partners: 通过完整比对拟合获得的各位点前三伙伴，按校正分数降序排列。
+        row_indices: 拟合所用去重序列在原始比对中的行索引。
+        weights: 与 row_indices 顺序相同的序列权重。
+        columns: 保留用于拟合的原始比对列索引，从 0 开始。
+        coverage: 每个原始列中标准氨基酸所占的加权比例。
+        fit_status: 拟合器的状态或失败原因，未执行拟合时为初始状态。
+        half_overlap: 两个半样本的前三伙伴交集所占比例，无法比较时为 NaN。
     """
 
     scope: str
@@ -75,15 +99,29 @@ class DCAResult:
 
     @property
     def n_eff(self) -> float:
+        """用于拟合的有效序列数，等于去重后各行权重之和。"""
         return float(self.weights.sum())
 
     @property
     def neff_per_column(self) -> float:
+        """每个保留列对应的有效序列数，未保留任何列时为 NaN。"""
         return self.n_eff / len(self.columns) if self.columns.size else np.nan
 
 
 def _read_pair_norms(model_path, length, weights, q, fit_status):
-    """Read float32 plmc v2 parameters and center each 21-state pair block."""
+    """从 plmc v2 的 float32 模型中提取零和规范下的位点对耦合范数。
+
+    Args:
+        model_path: plmc 写出的二进制模型路径。
+        length: 拟合比对的列数。
+        weights: 拟合输入的序列权重，用其倒数核验模型中保存的邻居数。
+        q: 字母表中的状态数，含缺口状态。
+        fit_status: 通过文件大小和权重校验后返回的优化状态。
+
+    Returns:
+        二元组，含对称的 Frobenius 范数矩阵和状态字符串。文件缺失、大小
+        不符或模型权重不匹配时，矩阵为 None，状态字符串给出原因。
+    """
     # Header and alphabet, row weights, query and site map, fields, then
     # two upper triangles of float32 blocks (pair frequencies followed by J).
     triangle_bytes = length * (length - 1) // 2 * q * q * 4
@@ -122,11 +160,21 @@ def _fit_plmc(
     max_iterations: int,
     num_threads: int,
 ) -> tuple[np.ndarray | None, str]:
-    """Fits a weighted 21-state Potts model and reads its zero-sum pair norms.
+    """拟合加权的 21 状态 Potts 模型并读取零和规范下的耦合范数。
 
-    The input contains the retained columns in model order. Residues 0..19
-    follow ACDEFGHIKLMNPQRSTVWY and code 20 denotes a gap. The status is the
-    optimizer's convergence message on success, or the cause of failure.
+    Args:
+        encoded_msa: 已筛选列的二维比对，列按拟合顺序排列。编码 0 至 19
+            对应 ACDEFGHIKLMNPQRSTVWY，20 表示缺口。
+        weights: 每条输入序列的权重，按比对行序排列。
+        plmc_path: plmc 可执行文件路径，为 None 时依次查询项目所附程序和 PATH。
+        lambda_h: 单位点场参数的正则化系数。
+        lambda_j: 位点对耦合参数的正则化系数。
+        max_iterations: 优化器最大迭代次数。
+        num_threads: 分配给 plmc 的 OpenMP 线程数。
+
+    Returns:
+        二元组，含对称的耦合范数矩阵和收敛状态。程序启动、优化或模型文件
+        校验失败时返回 None 和失败原因。
     """
     length = encoded_msa.shape[1]
     alphabet = b"-ACDEFGHIKLMNPQRSTVWY"
@@ -183,6 +231,19 @@ def _fit_plmc(
 
 
 def _reference_map(query, length_a, reference_positions):
+    """生成或验证各比对列到链内参考位置的映射。
+
+    Args:
+        query: 首行参考序列的整数编码。20 表示缺口，未知残基占一个参考位置。
+        length_a: 属于 A 链的前导列数，后续列的参考位置独立编号。
+        reference_positions: 每一列的显式整数参考位置，为 None 时按各链顺序推算。
+
+    Returns:
+        与 query 形状相同的参考位置数组。自动编号从 1 开始，缺口标记为 0。
+
+    Raises:
+        ValueError: 显式映射形状不符、元素类型不是整数，或标准残基的位置小于 1。
+    """
     if reference_positions is not None:
         positions = np.asarray(reference_positions)
         if positions.shape != query.shape or not np.issubdtype(positions.dtype, np.integer):
@@ -200,7 +261,16 @@ def _reference_map(query, length_a, reference_positions):
 def _select_dca_columns(
     rows: np.ndarray, query: np.ndarray, weights: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return variable query columns with >=80% weighted coverage, and all coverages."""
+    """选择参考残基有效、加权覆盖率至少 80% 且有变异的比对列。
+
+    Args:
+        rows: 参与拟合的编码比对行，编码 0 至 19 为标准氨基酸。
+        query: 完整比对的参考行，用于判断每列参考残基是否有效。
+        weights: 与 rows 对齐的序列权重，正权重行参与变异判定。
+
+    Returns:
+        二元组，含保留列的原始零起始索引，以及所有输入列的加权覆盖率。
+    """
     valid = rows < 20
     coverage = np.average(valid, axis=0, weights=weights)
     eligible = (query < 20) & (coverage >= 0.8)
@@ -212,7 +282,14 @@ def _select_dca_columns(
 
 
 def _apply_dca_apc(raw: np.ndarray) -> np.ndarray | None:
-    """Correct the full Frobenius matrix using off-diagonal row and global means."""
+    """使用非对角元素的行均值与全局均值对耦合范数进行 APC 校正。
+
+    Args:
+        raw: 以保留位点为行和列的对称 Frobenius 范数矩阵。
+
+    Returns:
+        对角线为零的校正矩阵。全局均值非有限或不大于 1e-12 时返回 None。
+    """
     corrected = np.array(raw, dtype=np.float64, copy=True)
     np.fill_diagonal(corrected, 0.0)
     row_means = corrected.sum(axis=1) / (len(corrected) - 1)
@@ -225,7 +302,16 @@ def _apply_dca_apc(raw: np.ndarray) -> np.ndarray | None:
 
 
 def _record_top3(raw, corrected, a_sites, candidates, offset, result):
-    """Rank partners by signed APC score and retain their raw Frobenius norms."""
+    """按有符号 APC 得分排序，将前三伙伴及其均值写入结果。
+
+    Args:
+        raw: 保留列之间的原始 Frobenius 范数矩阵。
+        corrected: 与 raw 对齐的 APC 校正分数矩阵。
+        a_sites: 待评分 A 链位点在保留列中的索引。
+        candidates: 候选伙伴在保留列中的索引，排序前排除位点自身。
+        offset: 伙伴链在原始拼接比对中的起始列，用于换算链内列索引。
+        result: 就地更新伙伴记录、位点得分及缺失原因的对象。
+    """
     columns = result.columns
     for i in a_sites:
         partners = candidates[candidates != i]
@@ -246,7 +332,13 @@ def _record_top3(raw, corrected, a_sites, candidates, offset, result):
 
 
 def _score_model(msa, row_indices, result):
-    """Fit on the selected rows, keeping the same query coordinates for split fits."""
+    """在指定行上拟合并记录结果，完整样本和半样本共用相同的参考坐标。
+
+    Args:
+        msa: 以首行为参考序列的完整编码比对。
+        row_indices: 本次拟合所用序列在 msa 中的原始行索引。
+        result: 就地写入筛选结果、拟合状态、位点得分及缺失原因的对象。
+    """
     settings = result.settings
     result.row_indices = row_indices
     rows = msa[row_indices]
@@ -287,12 +379,34 @@ def _score_model(msa, row_indices, result):
 
 
 def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference_positions, settings):
+    """筛选并去重输入序列，计算 A 链各位点的链内或跨链耦合得分。
+
+    Args:
+        encoded_msa: 整数编码的多序列比对，首行为参考序列，A 链在前。
+        length_a: 原始比对中属于 A 链的前导列数。
+        scope: A 表示仅拟合 A 链，A|B 表示拟合经验证的双链配对比对。
+        verified_pairs: 跨链模式中按输入行序提供的配对验证布尔掩码。
+            为 None 时跨链得分记为缺失。
+        reference_positions: 按输入列顺序给出的链内参考位置，或 None 以自动编号。
+        settings: plmc 参数、深度阈值和半样本稳定性检查设置。
+
+    Returns:
+        含原始 A 链各列得分、缺失原因、伙伴和质量信息的 DCAResult。
+
+    Raises:
+        ValueError: 参考位置映射无效，或跨链验证掩码的形状或类型不符。
+    """
     msa = np.asarray(encoded_msa)
     n_rows, length = msa.shape
     query = msa[0] if n_rows else np.full(length, 20)
     positions = _reference_map(query, length_a, reference_positions)
 
     def empty_result():
+        """创建用于一次拟合的结果对象。
+
+        Returns:
+            共享当前输入的参考坐标，每个 A 链位点的初始得分均为 NaN 的 DCAResult。
+        """
         return DCAResult(
             scope=scope, settings=settings, reference_positions=positions,
             chain_length_a=length_a, n_input=n_rows,
@@ -348,12 +462,20 @@ def calculate_intra_chain_dca(
     reference_positions: np.ndarray | None = None,
     settings: DCASettings = DCASettings(),
 ) -> DCAResult:
-    """Fit E03 on the independently searched A MSA, reference sequence first.
+    """在独立检索的 A 链比对上计算链内 DCA 特征 E03。
 
-    chain_length_a, if supplied, must equal the full width of the input.
-    Pass one-based reference_positions when the input is a construct.
-    Scores are dimensionless and shared by all substitutions at each site.
-    With unset depth/stability cutoffs they are technical estimates.
+    Args:
+        encoded_msa: A 链的二维整数编码比对，首行为参考序列。
+        chain_length_a: A 链的比对列数，省略时使用输入比对的完整宽度。
+        reference_positions: 每列对应的链内参考位置。截短或不连续构建体应提供
+            完整参考序列中从 1 开始的位置，为 None 时按去缺口的参考行编号。
+        settings: 拟合和质量检查设置。未设置深度或稳定性阈值时，相应检查未评估。
+
+    Returns:
+        含 A 链位点得分和伙伴的 DCAResult。得分无量纲，同一位点的替换共享该值。
+
+    Raises:
+        ValueError: 提供的 A 链长度与比对宽度不一致，或参考位置映射无效。
     """
     length = encoded_msa.shape[1]
     if chain_length_a is not None and chain_length_a != length:
@@ -369,15 +491,23 @@ def calculate_cross_chain_dca(
     reference_positions: np.ndarray | None = None,
     settings: DCASettings = DCASettings(),
 ) -> DCAResult:
-    """Fit E04 on a concatenated A|B MSA, with its mapped query in row zero.
+    """在配对的 A|B 拼接比对上计算跨链 DCA 特征 E04。
 
-    verified_pairs is the upstream, per-row verification of query/construct
-    mapping and homolog identity, species and paralog resolution. Unverified
-    and single-chain padding rows are excluded before deduplication/weighting.
-    Without a verified query, scores are NA. reference_positions enumerates
-    A followed by B using one-based positions in each full reference. If
-    omitted, numbering starts at one on each chain's ungapped query.
-    APC uses every retained A and B column before extracting partners on B.
+    Args:
+        encoded_msa: A 在前、B 在后的二维编码比对，第 0 行为映射到构建体的参考序列。
+        chain_length_a: A 链占据的前导列数，余下的列属于 B 链。
+        verified_pairs: 逐行布尔掩码，表示上游已核实参考映射、同源蛋白身份、
+            物种及旁系同源关系。去重加权前排除未经验证或仅含单链残基的行。
+        reference_positions: 按 A、B 顺序给出的链内参考位置。为 None 时，
+            对各链去除缺口后的参考序列分别从 1 开始编号。
+        settings: 拟合、有效深度和半样本稳定性检查设置。
+
+    Returns:
+        含各 A 链位点得分和 B 链伙伴的 DCAResult。先对所有保留列做 APC 校正，
+        再选择 B 链伙伴。缺少验证掩码或已验证的参考行时，各位点得分为 NaN。
+
+    Raises:
+        ValueError: 链的分界未给两条链各留至少一列、验证掩码格式错误或参考映射无效。
     """
     if not 0 < chain_length_a < encoded_msa.shape[1]:
         raise ValueError("A paired alignment must contain columns for both A and B")

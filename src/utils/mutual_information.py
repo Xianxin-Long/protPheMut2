@@ -136,6 +136,24 @@ def _calculate_chain_mi(
     *,
     intra_chain: bool,
 ) -> dict:
+    """汇总链 A 各位点与三个候选伙伴的平均 APC 校正互信息。
+
+    Args:
+        encoded_msa: 非负整数编码的多序列比对，首行为参考序列，链 A 在前。
+            0 至 19 表示标准氨基酸。
+        chain_length_a: 比对开头属于链 A 的列数。
+        min_pair_depth: 两列均为标准氨基酸的序列权重之和须达到的下限。
+        weights: 与输入行顺序一致的序列权重。为 None 时从完整比对计算。
+        intra_chain: 为 True 时仅在 A 链内校正和选择伙伴。为 False 时在
+            两条链的保留列上校正，再从 B 链选择伙伴。
+
+    Returns:
+        从 A 链原始比对列的零起始索引到得分的字典。每个得分为校正互信息
+        最高的三个合格伙伴的均值。合格伙伴少于三个的位点省略。
+
+    Raises:
+        ValueError: 提供的权重不是每条输入序列对应一个值的一维数组。
+    """
     if weights is None:
         weights = calculate_sequence_weights(encoded_msa)
     else:

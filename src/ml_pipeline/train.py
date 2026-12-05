@@ -27,7 +27,15 @@ import xgboost
 
 
 def _make_pipeline(estimator, *, standardize: bool = False):
-    """Keep imputation and optional scaling inside each model's fit boundary."""
+    """将缺失值填补、可选的标准化和分类器组成同一条训练流水线。
+
+    Args:
+        estimator: 放在预处理步骤之后的分类器。
+        standardize: 是否在按列中位数填补后进行标准化。
+
+    Returns:
+        尚未拟合的流水线。各预处理步骤仅使用传给 fit 的样本。
+    """
     steps = [impute.SimpleImputer(strategy="median", keep_empty_features=True)]
     if standardize:
         steps.append(preprocessing.StandardScaler())
@@ -48,11 +56,29 @@ class GroupedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
     def __init__(
         self, C: float = 1.0, gamma: str | float = "scale",
     ):
+        """设置用于每次拟合的 RBF 核 SVM 超参数。
+
+        Args:
+            C: SVM 的正则化强度倒数。
+            gamma: RBF 核系数，接受数值或 SVC 支持的计算方式。
+        """
         self.C = C
         self.gamma = gamma
 
     def fit(self, X, y, *, groups=None):
-        """Rebuild two calibration folds using only the current fit subset."""
+        """在当前样本内按位点构造两折，用折外分数拟合概率校准器。
+
+        Args:
+            X: 当前训练子集的二维特征矩阵。
+            y: 与特征矩阵逐行对应的类别标签。
+            groups: 与训练行对应的位点标识，拟合时须提供。
+
+        Returns:
+            已拟合 SVM 和 sigmoid 概率校准器的当前实例。
+
+        Raises:
+            ValueError: 当前训练子集包含的类别少于两个。
+        """
         sites = np.asarray(groups)
         classes = np.unique(y)
         if len(classes) < 2:
@@ -73,14 +99,38 @@ class GroupedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
         return self
 
     def predict_proba(self, X):
+        """计算每个样本经 sigmoid 校准后的类别概率。
+
+        Args:
+            X: 与训练特征列顺序一致的二维特征矩阵。
+
+        Returns:
+            形状为 (样本数, 类别数) 的概率矩阵，列顺序与 classes_ 一致。
+
+        Raises:
+            NotFittedError: 当前实例尚未拟合校准器。
+        """
         check_is_fitted(self, "calibrator_")
         return self.calibrator_.predict_proba(X)
 
     def predict(self, X):
+        """返回每个样本校准概率最大的类别。
+
+        Args:
+            X: 与训练特征列顺序一致的二维特征矩阵。
+
+        Returns:
+            与输入行一一对应的类别标签数组。
+        """
         probabilities = self.predict_proba(X)
         return self.classes_[np.argmax(probabilities, axis=1)]
 
     def __sklearn_tags__(self):
+        """返回当前分类器在 scikit-learn 中的能力标签。
+
+        Returns:
+            标记了输入特征允许包含 NaN 的标签对象。
+        """
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True
         return tags
@@ -94,12 +144,33 @@ class _StackingLogisticRegression(linear_model.LogisticRegression):
     """
 
     def fit(self, X, y, sample_weight=None, *, groups=None):
+        """用基模型的折外预测拟合逻辑回归元分类器。
+
+        Args:
+            X: 堆叠分类器生成的折外预测特征矩阵。
+            y: 对应各行的类别标签。
+            sample_weight: 可选的逐样本拟合权重。
+            groups: 堆叠分类器传递的位点元数据，元分类器拟合时忽略此参数。
+
+        Returns:
+            已拟合的逻辑回归元分类器。
+        """
         del groups
         return super().fit(X, y, sample_weight=sample_weight)
 
 
 def _select_best_trial(study: optuna.Study) -> optuna.trial.FrozenTrial:
-    """Use the earliest completed trial within 1e-6 of the minimum loss."""
+    """在损失距最小值不超过 1e-6 的已完成试验中选择编号最小者。
+
+    Args:
+        study: 以最小化损失为目标的单目标 Optuna 调参研究。
+
+    Returns:
+        选定试验的记录，其中包含用于最终拟合的超参数。
+
+    Raises:
+        ValueError: 研究中没有已完成的试验。
+    """
     minimum = study.best_value
     return next(
         trial for trial in study.trials
@@ -132,7 +203,18 @@ def _prepare_cv_splits(
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
     sites: np.ndarray | None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Freeze the supplied folds and check site separation in local row order."""
+    """保存交叉验证的折划分，并在提供位点时检查训练与验证位点是否重叠。
+
+    Args:
+        cv_splits: 各折训练行和验证行的位置索引，均相对于当前训练集。
+        sites: 与当前训练行对齐的位点数组。传入 None 时跳过位点检查。
+
+    Returns:
+        依原顺序排列的各折训练和验证索引对。
+
+    Raises:
+        ValueError: 同一折的训练集和验证集含有相同位点。
+    """
     splits = list(cv_splits)
     if sites is not None:
         for fold, (fit, valid) in enumerate(splits, start=1):
@@ -151,7 +233,20 @@ def _tune_and_refit(
     *,
     groups: ArrayLike | None = None,
 ):
-    """Share sequential tuning, sample-weighted scoring, and final refitting."""
+    """按验证样本数加权的 Brier 损失调参，再用全部训练行重新拟合。
+
+    Args:
+        cv_splits: 各折训练和验证行相对于 X_train 的位置索引。
+        X_train: 完整训练集的数值特征矩阵。
+        y_train: 与训练行对齐的整数类别标签，类别索引对应概率矩阵各列。
+        suggest_params: 接收一次 Optuna 试验并返回候选超参数字典的函数。
+        make_model: 接收超参数字典和当前拟合行位置，返回新分类器的函数。
+        n_trials: 顺序执行的 Optuna 试验次数。
+        groups: 可选的逐行位点标识，用于检查各折并传给分类器的 fit 方法。
+
+    Returns:
+        使用选定超参数在完整训练集上拟合的模型。
+    """
     sites = None if groups is None else np.asarray(groups)
     splits = _prepare_cv_splits(cv_splits, sites)
     study = optuna.create_study(
@@ -161,6 +256,14 @@ def _tune_and_refit(
     )
 
     def objective(trial: optuna.Trial) -> float:
+        """评估该次试验的候选超参数。
+
+        Args:
+            trial: 用于采样一组候选超参数的 Optuna 试验。
+
+        Returns:
+            按各折验证样本数加权的平均 Brier 损失。
+        """
         params = suggest_params(trial)
         fold_losses = []
         fold_sizes = []
@@ -202,12 +305,29 @@ def train_elastic_net(
         Fitted imputation/scaling/classifier pipeline with selected parameters.
     """
     def suggest_params(trial: optuna.Trial) -> dict:
+        """采样 Elastic Net 逻辑回归的正则化参数。
+
+        Args:
+            trial: 当前的 Optuna 试验。
+
+        Returns:
+            包含正则化强度倒数 C 和 L1 混合比例 l1_ratio 的字典。
+        """
         return {
             "C": trial.suggest_float("C", 0.01, 10.0, log=True),
             "l1_ratio": trial.suggest_float("l1_ratio", 0.0, 1.0),
         }
 
     def make_model(params: dict, fit_idx: np.ndarray) -> pipeline.Pipeline:
+        """构造使用给定参数的 Elastic Net 逻辑回归流水线。
+
+        Args:
+            params: 传给逻辑回归的正则化参数。
+            fit_idx: 调参流程传入的拟合行位置，本模型构造时无需使用。
+
+        Returns:
+            包含中位数填补、标准化和逻辑回归的未拟合流水线。
+        """
         del fit_idx
         # sklearn < 1.8 also requires an explicit Elastic Net penalty.
         legacy = {}
@@ -250,6 +370,14 @@ def train_rbf_svm(
     sites = np.asarray(groups)
 
     def suggest_params(trial: optuna.Trial) -> dict:
+        """采样 RBF 核 SVM 的正则化和核参数。
+
+        Args:
+            trial: 当前的 Optuna 试验。
+
+        Returns:
+            包含正则化强度倒数 C 和核系数 gamma 的字典。
+        """
         return {
             "C": trial.suggest_float("C", 0.1, 10.0, log=True),
             "gamma": trial.suggest_categorical(
@@ -258,6 +386,15 @@ def train_rbf_svm(
         }
 
     def make_model(params: dict, fit_idx: np.ndarray):
+        """构造在拟合时按位点分折校准的 SVM。
+
+        Args:
+            params: SVM 的正则化和 RBF 核参数。
+            fit_idx: 调参流程传入的拟合行位置，位点分组由 fit 接收。
+
+        Returns:
+            使用给定超参数的未拟合 GroupedCalibratedSVM 实例。
+        """
         del fit_idx
         return GroupedCalibratedSVM(**params)
 
@@ -283,6 +420,14 @@ def train_extra_trees(
         Fitted imputation/classifier pipeline with selected parameters.
     """
     def suggest_params(trial: optuna.Trial) -> dict:
+        """采样极端随机树的叶节点、特征和深度参数。
+
+        Args:
+            trial: 当前的 Optuna 试验。
+
+        Returns:
+            包含 min_samples_leaf、max_features 和 max_depth 的字典。
+        """
         return {
             "min_samples_leaf": trial.suggest_categorical(
                 "min_samples_leaf", [2, 5, 10, 20]
@@ -294,6 +439,15 @@ def train_extra_trees(
         }
 
     def make_model(params: dict, fit_idx: np.ndarray) -> pipeline.Pipeline:
+        """构造包含 500 棵极端随机树的分类流水线。
+
+        Args:
+            params: 传给 ExtraTreesClassifier 的树结构参数。
+            fit_idx: 调参流程传入的拟合行位置，本模型构造时无需使用。
+
+        Returns:
+            包含中位数填补和极端随机树分类器的未拟合流水线。
+        """
         del fit_idx
         return _make_pipeline(ensemble.ExtraTreesClassifier(
             **params, n_estimators=500,
@@ -324,6 +478,14 @@ def train_xgboost(
     n_classes = len(np.unique(y_train))
 
     def suggest_params(trial: optuna.Trial) -> dict:
+        """采样 XGBoost 的树结构、学习率与正则化参数。
+
+        Args:
+            trial: 当前的 Optuna 试验。
+
+        Returns:
+            本次试验的树深、树数量、学习率、最小子节点权重和 L2 正则化参数。
+        """
         return {
             "max_depth": trial.suggest_int("max_depth", 2, 4),
             "n_estimators": trial.suggest_categorical(
@@ -341,6 +503,15 @@ def train_xgboost(
         }
 
     def make_model(params: dict, fit_idx: np.ndarray) -> pipeline.Pipeline:
+        """依训练集类别数构造二分类或多分类 XGBoost 流水线。
+
+        Args:
+            params: 传给 XGBClassifier 的候选超参数。
+            fit_idx: 调参流程传入的拟合行位置，目标函数使用完整训练集类别数。
+
+        Returns:
+            包含中位数填补和 XGBoost 分类器的未拟合流水线。
+        """
         del fit_idx
         objective_params = {"objective": "binary:logistic"}
         if n_classes > 2:

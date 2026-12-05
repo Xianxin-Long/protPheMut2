@@ -15,7 +15,14 @@ _AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
 
 
 def _remove_a3m_insertions(sequence: str) -> str:
-    """Removes lowercase insertions and dots from an A3M sequence."""
+    """移除 A3M 序列中的小写插入残基及点号。
+
+    Args:
+        sequence: 一条 A3M 序列记录的序列部分。
+
+    Returns:
+        按输入顺序保留的比对字符，包括表示缺口的连字符。
+    """
     return "".join(
         character
         for character in sequence
@@ -236,7 +243,16 @@ class MSAEncoder:
 
 
 def _mutation_columns(msa: EncodedMSA, model: dca.DCAResult) -> dict[tuple[int, str], int]:
-    """Index chain A columns by full-reference position and query residue."""
+    """建立突变参考位点到 A 链比对列的索引。
+
+    Args:
+        msa: 第一行为查询序列、以 A 链起始的编码比对。
+        model: 对应该比对的 DCA 结果，提供 A 链列数及其参考位置。
+
+    Returns:
+        从（全长参考位置，查询氨基酸）到从 0 开始的比对列号的映射。
+        只收录查询序列在该列为标准氨基酸的位点。
+    """
     if not len(msa.encoded_msa):
         return {}
     query_a = msa.encoded_msa[0, :model.chain_length_a]
@@ -273,6 +289,9 @@ class EvolEncoder:
             verified_pairs: Boolean mask in paired_msa row order, including the
                 query. True identifies a row verified upstream for both chains.
             dca_settings: Fit and quality settings for the two independent models.
+
+        Raises:
+            ValueError: If both msa and paired_msa supply a paired alignment.
         """
         self.mutations = []
         self.read_mutations(path)

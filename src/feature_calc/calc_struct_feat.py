@@ -24,7 +24,15 @@ _MAX_ASA = residue_sasa_scales["Wilke"]
 
 
 def _mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
-    """Join the residue_mapping.py CSV to observed residues by author ID."""
+    """按作者残基编号和插入码，将参考位点与目标链的观测残基关联。
+
+    Args:
+        path: residue_mapping.py 生成的映射 CSV 路径。
+        target: 保留作者残基编号的目标链。
+
+    Returns:
+        从 1 开始的参考位置到链中实际观测残基的映射。
+    """
     mapped = {}
     with open(path, newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
@@ -36,7 +44,15 @@ def _mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
 
 
 def _run_surface(tool, path):
-    """Return available residue values, leaving a failed tool's fields missing."""
+    """在指定结构上运行表面积或二级结构工具，提取 A 链的结果。
+
+    Args:
+        tool: 接受结构路径和链标识的残基级计算函数。
+        path: 单链或复合物的临时 mmCIF 文件路径。
+
+    Returns:
+        以临时残基标识为键的计算结果；读写、子进程或解析出错时返回空字典。
+    """
     try:
         return tool(path, "A")
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -64,6 +80,18 @@ class StructEncoder:
         low_confidence_sites: Collection[int] = (),
         interface_reliable: bool = True,
     ) -> None:
+        """载入突变记录并设置结构、残基映射和置信度筛选条件。
+
+        Args:
+            path: 突变文件路径，每行包含标识符和形如 A42V 的替换。
+            pdb_path: 野生型 PDB 或 mmCIF 文件路径，缺失时 S01–S06 均为 NaN。
+            mapping_path: 参考位置到作者残基编号与插入码的映射 CSV 路径。
+            chain_a: 携带突变的目标链在结构文件中的作者链标识。
+            chain_b: 互作链的作者链标识。单体可省略此项。
+            reference_fasta: 可选的参考 FASTA，用第一条序列核对野生型残基。
+            low_confidence_sites: 跳过特征赋值的参考位点，从 1 开始编号。
+            interface_reliable: 是否使用互作链计算 S04–S06。
+        """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
         self.chain_a = chain_a
@@ -74,11 +102,20 @@ class StructEncoder:
         self.read_mutations(path)
 
     def read_mutations(self, path: str | Path) -> None:
-        """Replace the mutation records in file order."""
+        """按文件顺序替换编码器中的突变记录。
+
+        Args:
+            path: 每行包含标识符和一个单氨基酸替换的文本文件路径。
+        """
         self.mutations = read_mutations(path)
 
     def _site_features(self):
-        """Index site features by reference position and observed WT amino acid."""
+        """为具有观测坐标且野生型匹配的待编码位点计算结构特征。
+
+        Returns:
+            以（参考位置，野生型氨基酸）为键、以 S01–S06 字典为值的映射。
+            缺少结构或映射文件以及没有合格位点时返回空字典。
+        """
         if any(path is None or not path.is_file() for path in (self.pdb_path, self.mapping_path)):
             return {}
         chain_b = self.chain_b if self.interface_reliable and self.chain_b != self.chain_a else None

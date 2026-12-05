@@ -1,4 +1,4 @@
-"""Read residue areas and DSSP assignments from the selected protein coordinates."""
+"""从选定的蛋白质坐标计算残基可及表面积和 DSSP 二级结构。"""
 
 from io import StringIO
 import os
@@ -16,12 +16,19 @@ _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 def write_cif_inputs(
     folder: Path, target: Chain, partner: Chain,
 ) -> dict[tuple[int, str], tuple[int, str]]:
-    """Write A.cif / AB.cif and map original A residue IDs to temporary IDs.
+    """写出 A.cif 和含伙伴链时的 AB.cif，并保留目标链的编号映射。
 
-    FreeSASA 2.1.2 truncates mmCIF author chains and long residue numbers.
-    Give each selected chain compact residue IDs and preserve its coordinates
-    as strings; the PDB writer and the default MMCIFIO atom writer round to
-    three decimal places. Append B to exactly the atoms written for A.
+    按链重新分配连续残基编号，以适配 FreeSASA 2.1.2 对作者链名和长编号的
+    限制。以字符串写入坐标以保留精度，复合物沿用 A.cif 中全部目标链原子。
+
+    Args:
+        folder: 存放 mmCIF 输入文件的目录。
+        target: 已筛选重原子的目标链 A。
+        partner: 已筛选重原子的伙伴链 B，可为空链。
+
+    Returns:
+        目标链原始残基标识到临时标识的映射。键和值均由编号和插入码组成，
+        临时编号从 1 开始，临时插入码为空字符串。
     """
     atom_fields = ("id", "type_symbol", "label_atom_id", "label_comp_id",
                    "label_asym_id", "label_entity_id", "label_seq_id",
@@ -57,11 +64,20 @@ def write_cif_inputs(
 
 
 def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
-    """Calculate total residue ASA (Å²) with the fixed FreeSASA protocol.
+    """用固定的 FreeSASA 参数计算指定链各残基的总溶剂可及表面积。
 
-    FreeSASA sees every chain in the file. Only results for chain_id are
-    returned, keyed by temporary residue ID. The RSA format reports absolute
-    areas to two decimal places.
+    Args:
+        cif_path: 含所有参与表面积计算的链、采用临时编号的 mmCIF 输入路径。
+        chain_id: 要从结果中提取的链名。
+
+    Returns:
+        从临时残基标识（编号、空插入码）到绝对面积的字典。RSA 输出的面积
+        单位为 Å²，保留两位小数。
+
+    Raises:
+        FileNotFoundError: 找不到 FreeSASA 可执行文件。
+        subprocess.CalledProcessError: FreeSASA 执行失败。
+        ValueError: RSA 输出未包含预期的 FreeSASA 2.1.2 标识，或数值字段无效。
     """
     bundled = _TOOLS / "freesasa" / "bin" / "freesasa.exe"
     executable = bundled if os.name == "nt" and bundled.is_file() else "freesasa"
@@ -83,6 +99,14 @@ def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
 
 
 def _secondary_structure(code: str) -> str:
+    """将 DSSP 代码归并为三类二级结构。
+
+    Args:
+        code: DSSP 单字符二级结构代码。
+
+    Returns:
+        H、G、I 对应 helix，E、B 对应 strand，其余代码对应 coil。
+    """
     if code in {"H", "G", "I"}:
         return "helix"
     if code in {"E", "B"}:
@@ -91,7 +115,21 @@ def _secondary_structure(code: str) -> str:
 
 
 def residue_dssp(cif_path: Path, chain_id: str) -> dict[tuple[int, str], str]:
-    """Assign helix, strand or coil using DSSP 4.6.1 on the isolated target."""
+    """用 DSSP 4.6.1 为单独的目标链分配三类二级结构。
+
+    Args:
+        cif_path: 含目标链坐标和临时残基编号的 mmCIF 路径。
+        chain_id: 需要返回二级结构的链名。
+
+    Returns:
+        临时残基标识（编号、空插入码）到 helix、strand 或 coil 的映射。
+        DSSP 标记为问号的残基不进入映射。
+
+    Raises:
+        FileNotFoundError: 找不到 mkdssp 可执行文件。
+        subprocess.CalledProcessError: mkdssp 执行失败。
+        ValueError: 输出缺少预期的 DSSP 4.6.1 版本，或残基编号无法解析。
+    """
     chemistry = _TOOLS / "chemistry"
     bundled = chemistry / "Library" / "bin" / "mkdssp.exe"
     executable = "mkdssp"
