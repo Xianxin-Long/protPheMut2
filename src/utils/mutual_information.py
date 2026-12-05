@@ -1,4 +1,4 @@
-"""Calculates weighted mutual information and cross-chain coupling scores."""
+"""Calculates weighted mutual information and intra- and cross-chain scores."""
 
 import numpy as np
 
@@ -128,6 +128,50 @@ def apply_apc(raw_scores: np.ndarray) -> np.ndarray:
     return scores
 
 
+def _calculate_chain_mi(
+    encoded_msa: np.ndarray,
+    chain_length_a: int,
+    min_pair_depth: float,
+    weights: np.ndarray | None,
+    *,
+    intra_chain: bool,
+) -> dict:
+    if weights is None:
+        weights = calculate_sequence_weights(encoded_msa)
+    else:
+        weights = np.asarray(weights, dtype=np.float64)
+        if weights.shape != (encoded_msa.shape[0],):
+            raise ValueError("weights must have shape (num_sequences,)")
+    if intra_chain:
+        encoded_msa = encoded_msa[:, :chain_length_a]
+    columns = select_mi_columns(encoded_msa, weights)
+
+    a_indices = np.flatnonzero(columns < chain_length_a)
+    if intra_chain:
+        if a_indices.size < 4:
+            return {}
+        partner_indices = a_indices
+    else:
+        partner_indices = np.flatnonzero(columns >= chain_length_a)
+
+    raw_mi, pair_depths = calculate_mi_matrix(encoded_msa[:, columns], weights)
+    corrected = apply_apc(raw_mi)
+
+    scores = {}
+    for i in a_indices:
+        original_a = columns[i]
+        candidates = partner_indices[
+            (partner_indices != i) & (pair_depths[i, partner_indices] >= min_pair_depth)
+        ]
+        if candidates.size < 3:
+            continue
+        order = np.argsort(-corrected[i, candidates], kind="stable")[:3]
+        partners = candidates[order]
+        scores[original_a] = corrected[i, partners].mean()
+
+    return scores
+
+
 def calculate_cross_chain_mi(
     encoded_msa: np.ndarray,
     chain_length_a: int,
@@ -165,28 +209,39 @@ def calculate_cross_chain_mi(
     Raises:
         ValueError: If supplied weights do not have shape (num_sequences,).
     """
-    if weights is None:
-        weights = calculate_sequence_weights(encoded_msa)
-    else:
-        weights = np.asarray(weights, dtype=np.float64)
-        if weights.shape != (encoded_msa.shape[0],):
-            raise ValueError("weights must have shape (num_sequences,)")
-    columns = select_mi_columns(encoded_msa, weights)
+    return _calculate_chain_mi(
+        encoded_msa, chain_length_a, min_pair_depth, weights, intra_chain=False
+    )
 
-    a_indices = np.flatnonzero(columns < chain_length_a)
-    b_indices = np.flatnonzero(columns >= chain_length_a)
 
-    raw_mi, pair_depths = calculate_mi_matrix(encoded_msa[:, columns], weights)
-    corrected = apply_apc(raw_mi)
+def calculate_intra_chain_mi(
+    encoded_msa: np.ndarray,
+    chain_length_a: int,
+    min_pair_depth: float = 100.0,
+    *,
+    weights: np.ndarray | None = None,
+) -> dict:
+    """Scores each eligible chain A position by its three strongest A partners.
 
-    scores = {}
-    for i in a_indices:
-        original_a = columns[i]
-        candidates = b_indices[pair_depths[i, b_indices] >= min_pair_depth]
-        if candidates.size < 3:
-            continue
-        order = np.argsort(-corrected[i, candidates], kind="stable")[:3]
-        partners = candidates[order]
-        scores[original_a] = corrected[i, partners].mean()
+    Args:
+        encoded_msa: Integer alignment with chain A first and the reference
+            sequence in the first row, as in calculate_cross_chain_mi.
+        chain_length_a: Number of leading columns belonging to chain A.
+        min_pair_depth: Minimum effective pair depth, including the threshold.
+        weights: Optional sequence weights of shape (num_sequences,). If
+            omitted, weights are calculated from the full input alignment.
 
-    return scores
+    Returns:
+        A dictionary mapping original zero-based A column indices to the mean
+        of their three highest MI scores after APC over retained A columns.
+        Each position is paired only with other A positions. Positions with
+        fewer than three qualifying partners are omitted. Scores can be NaN
+        if APC is undefined.
+
+    Raises:
+        ValueError: If supplied weights do not have shape (num_sequences,).
+    """
+    return _calculate_chain_mi(
+        encoded_msa, chain_length_a, min_pair_depth, weights, intra_chain=True
+    )
+

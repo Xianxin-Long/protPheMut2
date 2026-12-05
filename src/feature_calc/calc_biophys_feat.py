@@ -1,3 +1,6 @@
+from src.utils.mutations import read_mutations
+
+
 # Kyte–Doolittle hydropathy index
 # AAindex: KYTJ820101
 HYDROPHOBICITY = {
@@ -9,7 +12,7 @@ HYDROPHOBICITY = {
 }
 
 # Krigbaum–Komoriya side-chain volume
-# AAindex: KRIW790103；保留数据库原始量表值
+# AAindex: KRIW790103
 SIDE_CHAIN_VOLUME = {
     "A":  27.5, "C":  44.6, "D":  40.0, "E":  62.0,
     "F": 115.5, "G":   0.0, "H":  79.0, "I":  93.5,
@@ -75,22 +78,7 @@ class BiophysEncoder:
             ValueError: If a line does not have two fields or its mutation
                 position cannot be parsed as an integer.
         """
-        with open(path) as mutation_file:
-            lines = list(mutation_file)
-
-        mutations = []
-        for line in lines:
-            _, mutation = line.split()
-            wild_type = mutation[0]
-            position = int(mutation[1:-1])
-            mutant = mutation[-1]
-            mutations.append({
-                "mutation": mutation,
-                "wt": wild_type,
-                "position": position,
-                "mut": mutant,
-            })
-        self.mutations = mutations
+        self.mutations = read_mutations(path)
 
     def encode(self) -> None:
         """Adds P01-P06 in place, each using the signed difference mut - wt.

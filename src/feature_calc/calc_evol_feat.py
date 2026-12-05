@@ -7,9 +7,8 @@ Mutation positions are one-based, while alignment slices are zero-based.
 
 import dataclasses
 import numpy as np
-from src.utils import entropy
-from src.utils import log_likelihood_ratio
-from src.utils import mutual_information
+from src.utils import direct_coupling_analysis as dca
+from src.utils import entropy, log_likelihood_ratio
 
 
 _AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
@@ -34,10 +33,14 @@ class EncodedMSA:
             alphabetical order, gaps use 20, and unknown residues use 21.
         chain_slices: Zero-based, half-open (start, end) column boundaries
             for each chain, in alignment order.
+        reference_positions: Optional one-based full-reference positions for
+            each input column, with zero for query gaps. Without a map, each
+            chain is numbered from its first ungapped query residue.
     """
 
     encoded_msa: np.ndarray
     chain_slices: tuple[tuple[int, int], ...]
+    reference_positions: np.ndarray | None = None
 
 
 class MSAParser:
@@ -201,8 +204,12 @@ class MSAEncoder:
         self.headers = kept_headers
         self.aligned_sequences = kept_sequences
 
-    def encode_msa(self) -> EncodedMSA:
+    def encode_msa(self, *, reference_positions: np.ndarray | None = None) -> EncodedMSA:
         """Returns a new encoding of the current, preprocessed alignment.
+
+        Args:
+            reference_positions: Full-reference column map for a cropped or
+                discontinuous construct, in the current alignment order.
 
         Returns:
             An EncodedMSA with uint8 residue codes and the current chain
@@ -219,48 +226,67 @@ class MSAEncoder:
         residue_to_code["-"] = 20
         residue_to_code["X"] = 21
 
-        rows = []
-        for sequence in self.aligned_sequences:
-            row = []
-            for residue in sequence:
-                row.append(residue_to_code[residue])
-            rows.append(row)
-
+        rows = [[residue_to_code[aa] for aa in sequence] for sequence in self.aligned_sequences]
+        width = sum(end - start for start, end in self.chain_slices)
         return EncodedMSA(
-            encoded_msa=np.array(rows, dtype=np.uint8),
+            encoded_msa=np.array(rows, dtype=np.uint8).reshape(len(rows), width),
             chain_slices=tuple(self.chain_slices),
+            reference_positions=reference_positions,
         )
 
 
-class EvolEncoder:
-    """Adds alignment-derived evolutionary features to mutation records.
+def _mutation_columns(msa: EncodedMSA, model: dca.DCAResult) -> dict[tuple[int, str], int]:
+    """Index chain A columns by full-reference position and query residue."""
+    if not len(msa.encoded_msa):
+        return {}
+    query_a = msa.encoded_msa[0, :model.chain_length_a]
+    return {
+        (position, _AMINO_ACIDS[code]): column
+        for column, (position, code) in enumerate(zip(model.reference_positions, query_a))
+        if code < 20
+    }
 
-    Attributes:
-        mutations: Records containing mutation notation, wild-type residue
-            (wt), one-based position, and mutant residue (mut). Calling encode()
-            adds the numeric F01, F02, and F03 features to these records.
-        msa: Encoded alignment with the mutated chain first.
-        is_complex: Whether to include cross-chain mutual information as F03.
-    """
+
+class EvolEncoder:
+    """Adds E01-E04 to mutation records and retains both DCA results for QC."""
 
     def __init__(
         self,
         path: str,
-        msa: EncodedMSA,
+        msa: EncodedMSA | None,
         is_complex: bool,
+        *,
+        paired_msa: EncodedMSA | None = None,
+        verified_pairs: np.ndarray | None = None,
+        dca_settings: dca.DCASettings = dca.DCASettings(),
     ) -> None:
         """Loads mutation records and stores their alignment context.
 
         Args:
             path: Path to the mutation file, with two whitespace-separated
                 fields per line. The second field uses notation such as A42V.
-            msa: Encoded alignment with mutations mapped to its first chain.
-            is_complex: Whether F03 should contain cross-chain MI scores.
+            msa: Independently searched chain A alignment for E01-E03.
+                A two-chain alignment supplied here by an existing caller is
+                treated as paired-only input, with E01-E03 missing.
+            is_complex: Enable the E04 branch for a complex.
+            paired_msa: A|B alignment for E04, in its own reference coordinates.
+            verified_pairs: Boolean mask in paired_msa row order, including the
+                query. True identifies a row verified upstream for both chains.
+            dca_settings: Fit and quality settings for the two independent models.
         """
         self.mutations = []
         self.read_mutations(path)
+        if msa is not None and len(msa.chain_slices) == 2:
+            if paired_msa is not None:
+                raise ValueError("Pass the independent A alignment as msa and A|B as paired_msa")
+            paired_msa, msa = msa, None
         self.msa = msa
         self.is_complex = is_complex
+        self.paired_msa = paired_msa
+        self.verified_pairs = verified_pairs
+        self.dca_settings = dca_settings
+        self.intra_dca: dca.DCAResult | None = None
+        self.cross_dca: dca.DCAResult | None = None
 
     def read_mutations(self, path: str) -> None:
         """Replaces mutation records with entries read from a text file.
@@ -291,40 +317,57 @@ class EvolEncoder:
             })
 
     def encode(self) -> None:
-        """Adds E01, E02, and E03 to each stored mutation record in place.
+        """Write A entropy, substitution log ratio, intra-A DCA and A|B DCA.
 
-        E01 is sequence-weighted site entropy normalized by log(20). E02 is
-        the negative natural-log mutant-to-wild-type count ratio with a
-        uniform pseudocount. E03 is the mean of the three highest eligible
-        APC-corrected cross-chain MI scores, or NaN when unavailable or when
-        is_complex is False. Mutation positions must index the first chain.
-        Sequence weights are calculated once from the full alignment and shared
-        by site entropy and cross-chain MI. MI is calculated only for complexes.
+        Each model is fitted once per alignment. A mutation is looked up by
+        its one-based reference position and WT residue in each query. Missing
+        alignments, unmapped sites and failed DCA scores give NaN.
         """
-        weights = entropy.calculate_sequence_weights(self.msa.encoded_msa)
-        site_entropies, counts = entropy.calculate_site_entropy(
-            self.msa.encoded_msa,
-            weights=weights,
-        )
-        if self.is_complex:
-            a_start, a_end = self.msa.chain_slices[0]
-            length_a = a_end - a_start
-            mi_scores = mutual_information.calculate_cross_chain_mi(
-                encoded_msa=self.msa.encoded_msa,
-                chain_length_a=length_a,
-                weights=weights,
+        a_columns = {}
+        self.intra_dca = None
+        if self.msa is not None:
+            (a_slice,) = self.msa.chain_slices
+            a = self.msa.encoded_msa
+            self.intra_dca = dca.calculate_intra_chain_dca(
+                a, a_slice[1] - a_slice[0],
+                reference_positions=self.msa.reference_positions,
+                settings=self.dca_settings,
             )
+            a_columns = _mutation_columns(self.msa, self.intra_dca)
+            if a_columns:
+                # Reuse the A weights when DCA kept all rows. E01/E02 retain
+                # their original weighting if DCA collapsed duplicate rows.
+                weights = self.intra_dca.weights
+                if len(weights) != len(a):
+                    a = a[(a < 20).any(axis=1)]
+                    weights = None
+                site_entropies, counts = entropy.calculate_site_entropy(a, weights=weights)
+
+        cross_scores = {}
+        self.cross_dca = None
+        if self.is_complex and self.paired_msa is not None:
+            paired = self.paired_msa
+            (a_start, a_end), _ = paired.chain_slices
+            self.cross_dca = dca.calculate_cross_chain_dca(
+                paired.encoded_msa, a_end - a_start,
+                verified_pairs=self.verified_pairs,
+                reference_positions=paired.reference_positions,
+                settings=self.dca_settings,
+            )
+            cross_scores = {
+                site: self.cross_dca.scores[col]
+                for site, col in _mutation_columns(paired, self.cross_dca).items()
+            }
 
         for record in self.mutations:
-            record["E01"] = float(site_entropies[record["position"] - 1])
-            record["E02"] = log_likelihood_ratio.calculate_substitution_score(
-                weighted_counts=counts,
-                position=record["position"],
-                wt=record["wt"],
-                mut=record["mut"],
-            )
-            if self.is_complex:
-                column_index = record["position"] - 1
-                record["E03"] = float(mi_scores.get(column_index, np.nan))
+            site = (record["position"], record["wt"])
+            col = a_columns.get(site)
+            if col is None:
+                record["E01"] = record["E02"] = record["E03"] = np.nan
             else:
-                record["E03"] = float("nan")
+                record["E01"] = float(site_entropies[col])
+                record["E02"] = log_likelihood_ratio.calculate_substitution_score(
+                    counts, col + 1, record["wt"], record["mut"],
+                )
+                record["E03"] = self.intra_dca.scores[col]
+            record["E04"] = cross_scores.get(site, np.nan)

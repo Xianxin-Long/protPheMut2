@@ -22,6 +22,7 @@ from sklearn import model_selection
 from sklearn import pipeline
 from sklearn import preprocessing
 from sklearn import svm
+from sklearn.utils.validation import check_is_fitted
 import xgboost
 
 
@@ -72,6 +73,7 @@ class GroupedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
         return self
 
     def predict_proba(self, X):
+        check_is_fitted(self, "calibrator_")
         return self.calibrator_.predict_proba(X)
 
     def predict(self, X):
@@ -116,13 +118,27 @@ def brier_loss(y_true: ArrayLike, proba: ArrayLike) -> float:
     Returns:
         Brier loss, equal to positive-class MSE for binary classification.
     """
-    probabilities = np.asarray(proba, dtype=float)
+    # sklearn checks probability row sums at the precision of the predictions.
+    probabilities = np.asarray(proba)
     return metrics.brier_score_loss(
         y_true,
         probabilities,
         labels=np.arange(probabilities.shape[1]),
         scale_by_half=True,
     )
+
+
+def _prepare_cv_splits(
+    cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
+    sites: np.ndarray | None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Freeze the supplied folds and check site separation in local row order."""
+    splits = list(cv_splits)
+    if sites is not None:
+        for fold, (fit, valid) in enumerate(splits, start=1):
+            if not set(sites[fit]).isdisjoint(sites[valid]):
+                raise ValueError(f"CV fold {fold} has a site in both training and validation.")
+    return splits
 
 
 def _tune_and_refit(
@@ -136,8 +152,8 @@ def _tune_and_refit(
     groups: ArrayLike | None = None,
 ):
     """Share sequential tuning, sample-weighted scoring, and final refitting."""
-    splits = list(cv_splits)
     sites = None if groups is None else np.asarray(groups)
+    splits = _prepare_cv_splits(cv_splits, sites)
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(n_startup_trials=10),
@@ -364,7 +380,8 @@ def train_stacking(
         cv_splits: Frozen grouped fit/validation positions within X_train.
             Validation folds must partition the rows. Each training fold
             needs enough sites/classes for any SVM calibration.
-        groups: Site values aligned with the training rows, assumed valid.
+        groups: Site values aligned with the training rows. A site shared
+            between a fold's training and validation rows raises ValueError.
         n_jobs: Number of parallel stacking jobs; -1 uses all processors.
 
     Returns:
@@ -373,7 +390,7 @@ def train_stacking(
         feature arrays.
     """
     sites = np.asarray(groups)
-    splits = list(cv_splits)
+    splits = _prepare_cv_splits(cv_splits, sites)
 
     stack = ensemble.StackingClassifier(
         estimators=estimators,
