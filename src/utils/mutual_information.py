@@ -140,23 +140,29 @@ def _calculate_chain_mi(
     *,
     intra_chain: bool,
 ) -> dict:
-    """汇总链 A 各位点与三个候选伙伴的平均 APC 校正互信息。
+    """Scores chain A sites by their three highest APC-corrected MI values.
 
     Args:
-        encoded_msa: 非负整数编码的多序列比对，首行为参考序列，链 A 在前。
-            0 至 19 表示标准氨基酸。
-        chain_length_a: 比对开头属于链 A 的列数。
-        min_pair_depth: 两列均为标准氨基酸的序列权重之和须达到的下限。
-        weights: 与输入行顺序一致的序列权重。为 None 时从完整比对计算。
-        intra_chain: 为 True 时仅在 A 链内校正和选择伙伴。为 False 时在
-            两条链的保留列上校正，再从 B 链选择伙伴。
+        encoded_msa: Nonnegative integer alignment with the reference sequence
+            in the first row and chain A first. Codes 0 through 19 denote
+            standard amino acids.
+        chain_length_a: Number of leading columns belonging to chain A.
+        min_pair_depth: Minimum total weight of sequences with standard amino
+            acids at both positions of a pair.
+        weights: Sequence weights in alignment row order. If None, weights
+            are calculated from the full input alignment.
+        intra_chain: If True, apply APC and select partners within chain A.
+            If False, apply APC to retained columns from both chains and select
+            partners from chain B.
 
     Returns:
-        从 A 链原始比对列的零起始索引到得分的字典。每个得分为校正互信息
-        最高的三个合格伙伴的均值。未通过筛选或合格伙伴少于三个的位点为 NaN。
+        A dictionary keyed by original zero-based chain A column indices.
+        Each score is the mean corrected MI of the three strongest eligible
+        partners. Filtered sites and sites with fewer than three eligible
+        partners have value NaN.
 
     Raises:
-        ValueError: 提供的权重不是每条输入序列对应一个值的一维数组。
+        ValueError: If supplied weights do not have shape (num_sequences,).
     """
     scores = dict.fromkeys(range(chain_length_a), np.nan)
     if not len(encoded_msa):

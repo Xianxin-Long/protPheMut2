@@ -1,4 +1,4 @@
-"""为结构特征计算选取已观测到的蛋白质重原子。"""
+"""Select observed protein heavy atoms and map reference sites to chain residues."""
 
 from collections import defaultdict
 import csv
@@ -38,14 +38,15 @@ def mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
 
 
 def read_optional_reference(path: str | Path | None) -> str | None:
-    """读取用于校验结构野生型的可选参考序列。
+    """Read the optional reference sequence used to verify wild-type residues.
 
     Args:
-        path: 参考 FASTA 路径，省略时不使用参考序列校验。
+        path: Path to the reference FASTA, or None to skip the sequence check.
 
     Returns:
-        第一条参考序列。未指定路径时返回 None；指定文件不可读或没有有效记录
-        时返回空字符串，使需要该参考序列的位点保持缺失。
+        The first reference sequence, or None when no path was supplied. An
+        unreadable file or invalid record yields an empty string so that sites
+        requiring a reference sequence can be left unscored.
     """
     if path is None:
         return None
@@ -56,14 +57,15 @@ def read_optional_reference(path: str | Path | None) -> str | None:
 
 
 def _conformers(residue):
-    """枚举标准残基的各个替代构象及其可用重原子。
+    """Yield the alternative conformers of a standard residue and their heavy atoms.
 
     Args:
-        residue: Biopython 残基对象，可包含无序的残基类型或原子位置。
+        residue: Biopython residue, possibly with disordered identities or atoms.
 
     Yields:
-        排序键、残基变体及原子名字典。排序键依次为负平均占有率、交替位置
-        标识和残基名。字典合并该构象专有的重原子和各构象共享的重原子。
+        A sorting key, residue variant, and atom-name mapping. The key contains
+        negative mean occupancy, alternate location ID, and residue name.
+        Each mapping includes the atoms shared across conformers.
     """
     variants = residue.disordered_get_list() if residue.is_disordered() == 2 else [residue]
     for variant in variants:
@@ -81,16 +83,17 @@ def _conformers(residue):
 
 
 def _protein_chain(model: Model, source_id: str | None, output_id: str) -> Chain:
-    """复制目标链的标准残基，为每个残基选择一个重原子构象。
+    """Copy one observed heavy-atom conformer per standard residue in a chain.
 
     Args:
-        model: 待提取链的结构模型。
-        source_id: 原始作者链名，为 None 或不存在时返回空链。
-        output_id: 新链使用的链名。
+        model: Structure model containing the author chain.
+        source_id: Author chain ID, or None to select an empty chain.
+        output_id: ID to assign to the new chain.
 
     Returns:
-        保留原始残基编号和插入码的链。每个残基采用平均占有率最高的构象，
-        并列时依次按交替位置标识和残基名字典序选择。
+        A chain retaining the original residue numbers and insertion codes.
+        The highest mean occupancy wins, with ties broken by alternate location
+        ID and residue name in lexical order. A missing source yields an empty chain.
     """
     chain = Chain(output_id)
     if source_id not in model:
@@ -111,16 +114,16 @@ def _protein_chain(model: Model, source_id: str | None, output_id: str) -> Chain
 
 
 def read_chains(path: Path, chain_a: str, chain_b: str | None) -> tuple[Chain, Chain]:
-    """从给定 PDB 或 mmCIF 装配体的首个模型中读取目标链和伙伴链。
+    """Read target and partner chains from the first model of a selected assembly.
 
     Args:
-        path: 已选装配体的结构文件路径。
-        chain_a: 目标链的作者链名。
-        chain_b: 伙伴链的作者链名，可为 None。
+        path: Path to the PDB or mmCIF assembly.
+        chain_a: Author ID of the target chain.
+        chain_b: Author ID of the partner chain, or None.
 
     Returns:
-        依次命名为 A 和 B 的目标链与伙伴链，重原子坐标保留输入文件精度。
-        未找到的链以空链表示。
+        The target and partner chains, renamed A and B, with heavy-atom
+        coordinates at the precision of the input file. A missing chain is empty.
     """
     is_cif = path.suffix.lower() in {".cif", ".mmcif"}
     parser = MMCIFParser(QUIET=True) if is_cif else PDBParser(QUIET=True)

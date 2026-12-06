@@ -1,4 +1,4 @@
-"""从同一套坐标生成 FoldX 输入，并记录可回溯到原始残基的编号映射。"""
+"""Prepare FoldX input coordinates and map tool residue IDs to author IDs."""
 
 import csv
 from hashlib import sha256
@@ -26,14 +26,14 @@ _MAP_FIELDS = (
 
 
 def missing_heavy_atoms(aa, atoms):
-    """列出标准残基在实验坐标或 FoldX 模型中缺失的重原子。
+    """List the heavy atoms missing from a standard residue.
 
     Args:
-        aa: 氨基酸的单字母代码。
-        atoms: 坐标中已有的原子名称。
+        aa: One-letter amino acid code.
+        atoms: Atom names present in the experimental or FoldX coordinates.
 
     Returns:
-        按名称排序的缺失重原子列表。
+        Missing heavy atom names in alphabetical order.
     """
     required = _BACKBONE.union(residue_atom_bond_state.get(aa, ()))
     if aa != "G":
@@ -42,15 +42,17 @@ def missing_heavy_atoms(aa, atoms):
 
 
 def _source_notes(path, is_cif):
-    """提取结构文件中的构建体注释和显式链终止记录。
+    """Read construct annotations and explicit chain ends from the source structure.
 
     Args:
-        path: 源结构文件路径。
-        is_cif: 源文件是否为 mmCIF 格式。
+        path: Path to the structure file.
+        is_cif: Whether the input is an mmCIF file.
 
     Returns:
-        注释和链终止位置的二元组。PDB 注释保留为原始行，终止位置用
-        作者链名、残基编号和插入码表示。mmCIF 注释按字段保存，终止位置集为空。
+        A pair containing the annotations and the set of chain ends. PDB
+        annotations retain their original lines. Each PDB chain end is an
+        (author chain, residue number, insertion code) tuple. For mmCIF,
+        annotations are keyed by field name and the set of chain ends is empty.
     """
     if is_cif:
         data = MMCIF2Dict(path)
@@ -74,15 +76,17 @@ def _source_notes(path, is_cif):
 
 
 def _tool_numbers(residues, author_chain, ends):
-    """为插入残基分配唯一工具编号，在肽链断点处保留编号间隔。
+    """Assign distinct numbers to inserted residues and leave gaps at peptide breaks.
 
     Args:
-        residues: 按结构顺序排列的非空残基序列。
-        author_chain: 这些残基所属的作者链名。
-        ends: 源文件显式标记为链末端的作者链名、编号和插入码三元组集合。
+        residues: Nonempty sequence of residues in structure order.
+        author_chain: Author chain ID of the residues.
+        ends: Set of (author chain, residue number, insertion code) tuples
+            marking explicit chain ends in the source.
 
     Returns:
-        与输入逐项对应的工具编号列表，以及编号不连续处前后两个残基的原始标识。
+        A list of tool numbers in input order and a list of numbering gaps.
+        Each gap identifies the original residues on either side.
     """
     steps, breaks = [], []
     for prev, curr in pairwise(residues):
@@ -104,21 +108,25 @@ def prepare_structure(
     pdb_path: Path | None, mapping_path: Path | None, group_a: tuple[str, ...],
     group_b: tuple[str, ...], folder: Path,
 ):
-    """从装配体的首个模型生成残基映射和修复前的 FoldX 输入。
+    """Write the residue map and unrepaired FoldX inputs from the first assembly model.
 
-    有参考位点成功映射时，输出 A 组首链的坐标；若指定了 B 组且两组链均
-    完整，再输出两组链的复合物坐标。映射表也保留未匹配的参考位点。
+    If a reference site maps successfully, write the first chain of group A.
+    Also write the complex when group B is specified and both groups are
+    complete. The mapping CSV retains unmatched reference sites.
 
     Args:
-        pdb_path: 原始 PDB 或 mmCIF 装配体路径，可为 None。
-        mapping_path: 含参考位点、结构编号及插入码的 CSV 路径，可为 None。
-        group_a: A 组的作者链名，首链用于与参考序列对齐。
-        group_b: B 组的作者链名；空元组表示没有伙伴组。
-        folder: 本次运行的输出目录，用于保存映射表及各分支的 input.pdb。
+        pdb_path: Path to the PDB or mmCIF assembly, or None.
+        mapping_path: Optional CSV mapping reference positions to author residue
+            numbers and insertion codes.
+        group_a: Author chain IDs in group A. The first chain carries the
+            reference sequence mapping.
+        group_b: Author chain IDs in group B, or an empty tuple for no partner.
+        folder: Directory for the mapping CSV and each branch's input.pdb.
 
     Returns:
-        已映射参考位点到残基记录的字典、两组工具链名字符串以及结构元数据。
-        源结构缺失或无法解析时前两项分别为空字典和两个空字符串。
+        A mapping from reference positions to residue records, a pair of tool
+        chain strings for the two groups, and structure metadata. A missing or
+        unreadable source yields an empty mapping and two empty chain strings.
     """
     if pdb_path is None:
         return {}, ("", ""), {"source_structure": None}

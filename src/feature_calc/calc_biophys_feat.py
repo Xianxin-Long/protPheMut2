@@ -1,4 +1,4 @@
-"""按输入突变的顺序计算 P01–P06 生物物理性质差值。"""
+"""Calculate biophysical differences P01–P06 in mutation-file order."""
 
 from math import nan
 
@@ -47,10 +47,11 @@ class BiophysEncoder:
     """Adds mutant-minus-wild-type biophysical features to mutation records."""
 
     def __init__(self, path: str) -> None:
-        """载入待编码的单氨基酸替换记录。
+        """Load single amino acid substitutions for encoding.
 
         Args:
-            path: 突变文件路径，每行包含一个标识符和一个形如 A42V 的替换。
+            path: Mutation file with an identifier and a substitution such as
+                A42V on each line.
         """
         self.read_mutations(path)
 

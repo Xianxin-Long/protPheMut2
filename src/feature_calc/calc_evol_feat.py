@@ -16,13 +16,13 @@ _AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
 
 
 def _remove_a3m_insertions(sequence: str) -> str:
-    """移除 A3M 序列中的小写插入残基及点号。
+    """Remove lowercase insertions and dots from an A3M sequence.
 
     Args:
-        sequence: 一条 A3M 序列记录的序列部分。
+        sequence: Sequence text from one A3M record.
 
     Returns:
-        按输入顺序保留的比对字符，包括表示缺口的连字符。
+        The remaining alignment characters in input order, including gap hyphens.
     """
     return "".join(
         character
@@ -51,13 +51,15 @@ class EncodedMSA:
     reference_positions: np.ndarray | None = None
 
     def has_chain_layout(self, n_chains: int) -> bool:
-        """检查指定数目的非空链是否连续覆盖整份比对。
+        """Check whether the requested number of chains spans the alignment.
 
         Args:
-            n_chains: 该特征所需的链数，链内为一条，跨链为两条。
+            n_chains: Required chain count, one for intra-chain features or
+                two for cross-chain features.
 
         Returns:
-            链的起止列与比对宽度相符时为 True。
+            True if that many nonempty slices cover every column exactly once
+            in chain order.
         """
         if len(self.chain_slices) != n_chains:
             return False
@@ -257,15 +259,16 @@ class MSAEncoder:
 
 
 def _mutation_columns(msa: EncodedMSA, model: dca.DCAResult) -> dict[tuple[int, str], int]:
-    """建立突变参考位点到 A 链比对列的索引。
+    """Map mutation sites in the full reference to chain A alignment columns.
 
     Args:
-        msa: 第一行为查询序列、以 A 链起始的编码比对。
-        model: 对应该比对的 DCA 结果，提供 A 链列数及其参考位置。
+        msa: Encoded alignment with the query in the first row and chain A
+            in the leading columns.
+        model: DCA result containing the width and reference positions of chain A.
 
     Returns:
-        从（全长参考位置，查询氨基酸）到从 0 开始的比对列号的映射。
-        只收录查询序列在该列为标准氨基酸的位点。
+        Zero-based column indices keyed by (full-reference position, query
+        residue) for columns where the query contains a standard amino acid.
     """
     if not len(msa.encoded_msa):
         return {}

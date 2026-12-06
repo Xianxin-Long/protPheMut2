@@ -1,4 +1,4 @@
-"""基于重原子坐标计算野生型参考残基及伙伴链的几何特征。"""
+"""Calculate heavy-atom geometry for wild-type reference residues and their partner."""
 
 from collections.abc import Iterable, Set
 
@@ -13,25 +13,26 @@ _CONTACT_RADIUS = 5.0 + 1e-12
 
 
 def _coordinates(residue: Residue) -> np.ndarray:
-    """按原子遍历顺序提取残基的重原子坐标。
+    """Collect a residue's heavy-atom coordinates in atom iteration order.
 
     Args:
-        residue: 已筛选重原子的残基。
+        residue: Residue containing the selected heavy atoms.
 
     Returns:
-        每个原子一行的双精度笛卡尔坐标数组。
+        A double-precision Cartesian coordinate array with one row per atom.
     """
     return np.array([atom.coord for atom in residue], dtype=np.float64)
 
 
 def _atom_index(residues: Iterable[tuple[int, Residue]]) -> tuple[cKDTree, list[int]]:
-    """为残基集合的重原子建立空间索引。
+    """Build a spatial index over the heavy atoms of a set of residues.
 
     Args:
-        residues: 非空的残基标识与残基对象配对序列。
+        residues: Nonempty iterable of (residue identifier, residue) pairs.
 
     Returns:
-        重原子坐标的 k-d 树，以及按相同原子顺序排列的所属残基标识。
+        A k-d tree of atom coordinates and a list giving the residue identifier
+        for each atom in tree order.
     """
     coords = []
     owners = []
@@ -42,15 +43,15 @@ def _atom_index(residues: Iterable[tuple[int, Residue]]) -> tuple[cKDTree, list[
 
 
 def _contact_residues(coords: np.ndarray, tree: cKDTree, owners: list[int]) -> set[int]:
-    """查找与查询原子相距不超过 5 Å 的残基。
+    """Find residues with at least one heavy atom within 5 Å of a query atom.
 
     Args:
-        coords: 查询残基的重原子坐标，每行对应一个原子。
-        tree: 候选接触原子的空间索引。
-        owners: 与空间索引中各原子逐项对应的残基标识。
+        coords: Query coordinates with one heavy atom per row.
+        tree: Spatial index of candidate contact atoms.
+        owners: Residue identifiers in the same order as atoms in the index.
 
     Returns:
-        至少有一个重原子满足距离条件的残基标识集合。
+        The set of residue identifiers meeting the inclusive distance threshold.
     """
     neighbors = tree.query_ball_point(coords, _CONTACT_RADIUS)
     return {owners[atom] for atoms in neighbors for atom in atoms}
@@ -61,18 +62,21 @@ def contact_features(
     partner: Chain,
     positions: Set[int],
 ) -> dict[int, tuple[int, float, int | float]]:
-    """按参考位点计算链内非局部接触数及伙伴链接触特征。
+    """Calculate intrachain and partner-chain contact features at mapped sites.
 
     Args:
-        target_residues: 从 1 开始的参考位点到已解析目标残基的映射，
-            包含无突变的位点。各残基仅含选定的重原子。
-        partner: 仅含选定重原子的伙伴链，可为空链。
-        positions: 要计算特征的已映射参考位点集合。
+        target_residues: Mapping from one-based reference positions to resolved
+            target residues, including unmutated positions. Each residue contains
+            only the selected heavy atoms.
+        partner: Partner chain containing selected heavy atoms. It may be empty.
+        positions: Mapped reference positions to score.
 
     Returns:
-        以参考位点为键的字典。每个值依次为 5 Å 内且序列位置相差大于 2 的
-        链内残基数（S03）、到伙伴链的最短重原子距离（S05，Å）和 5 Å 内
-        的伙伴链残基数（S06）。伙伴链为空时后两项均为 NaN。
+        A dictionary keyed by reference position. Each value contains the
+        number of same-chain residues within 5 Å and more than two positions
+        away in sequence (S03), the minimum heavy-atom distance to the partner
+        in Å (S05), and the number of partner residues within 5 Å (S06).
+        An empty partner chain yields NaN for S05 and S06.
     """
     if not positions:
         return {}

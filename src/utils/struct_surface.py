@@ -1,4 +1,4 @@
-"""从选定的蛋白质坐标计算残基可及表面积和 DSSP 二级结构。"""
+"""Calculate residue solvent accessibility and DSSP assignments from selected atoms."""
 
 from io import StringIO
 import os
@@ -16,19 +16,21 @@ _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 def write_cif_inputs(
     folder: Path, target: Chain, partner: Chain,
 ) -> dict[tuple[int, str], tuple[int, str]]:
-    """写出 A.cif 和含伙伴链时的 AB.cif，并保留目标链的编号映射。
+    """Write A.cif and, for a nonempty partner, AB.cif with matching target atoms.
 
-    按链重新分配连续残基编号，以适配 FreeSASA 2.1.2 对作者链名和长编号的
-    限制。以字符串写入坐标以保留精度，复合物沿用 A.cif 中全部目标链原子。
+    Each chain uses consecutive residue IDs to accommodate the chain and residue
+    number limits of FreeSASA 2.1.2. Coordinates are written as strings to
+    preserve precision, and AB.cif reuses all target atoms written to A.cif.
 
     Args:
-        folder: 存放 mmCIF 输入文件的目录。
-        target: 已筛选重原子的目标链 A。
-        partner: 已筛选重原子的伙伴链 B，可为空链。
+        folder: Directory for the mmCIF inputs.
+        target: Chain A with its selected heavy atoms.
+        partner: Chain B with its selected heavy atoms. It may be empty.
 
     Returns:
-        目标链原始残基标识到临时标识的映射。键和值均由编号和插入码组成，
-        临时编号从 1 开始，临时插入码为空字符串。
+        A mapping from original target residue IDs to temporary IDs. Each ID is
+        a (residue number, insertion code) pair. Temporary numbers start at one
+        and have an empty insertion code.
     """
     atom_fields = ("id", "type_symbol", "label_atom_id", "label_comp_id",
                    "label_asym_id", "label_entity_id", "label_seq_id",
@@ -64,20 +66,22 @@ def write_cif_inputs(
 
 
 def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
-    """用固定的 FreeSASA 参数计算指定链各残基的总溶剂可及表面积。
+    """Calculate total solvent-accessible area per residue with fixed FreeSASA settings.
 
     Args:
-        cif_path: 含所有参与表面积计算的链、采用临时编号的 mmCIF 输入路径。
-        chain_id: 要从结果中提取的链名。
+        cif_path: Input mmCIF with temporary residue numbering and all chains
+            to include in the surface calculation.
+        chain_id: Chain whose areas should be returned.
 
     Returns:
-        从临时残基标识（编号、空插入码）到绝对面积的字典。RSA 输出的面积
-        单位为 Å²，保留两位小数。版本不符时返回空字典。
+        Absolute areas keyed by temporary (residue number, empty insertion code)
+        pairs. RSA output reports areas in Å² to two decimal places. An
+        unexpected FreeSASA version yields an empty dictionary.
 
     Raises:
-        FileNotFoundError: 找不到 FreeSASA 可执行文件。
-        subprocess.CalledProcessError: FreeSASA 执行失败。
-        ValueError: RSA 输出中的数值字段无效。
+        FileNotFoundError: The FreeSASA executable cannot be found.
+        subprocess.CalledProcessError: FreeSASA exits unsuccessfully.
+        ValueError: A numeric RSA field cannot be parsed.
     """
     bundled = _TOOLS / "freesasa" / "bin" / "freesasa.exe"
     executable = bundled if os.name == "nt" and bundled.is_file() else "freesasa"
@@ -99,13 +103,13 @@ def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
 
 
 def _secondary_structure(code: str) -> str:
-    """将 DSSP 代码归并为三类二级结构。
+    """Group a DSSP code into one of three secondary structure classes.
 
     Args:
-        code: DSSP 单字符二级结构代码。
+        code: Single-character DSSP secondary structure assignment.
 
     Returns:
-        H、G、I 对应 helix，E、B 对应 strand，其余代码对应 coil。
+        H, G, and I map to helix. E and B map to strand. Other codes map to coil.
     """
     if code in {"H", "G", "I"}:
         return "helix"
@@ -115,20 +119,22 @@ def _secondary_structure(code: str) -> str:
 
 
 def residue_dssp(cif_path: Path, chain_id: str) -> dict[tuple[int, str], str]:
-    """用 DSSP 4.6.1 为单独的目标链分配三类二级结构。
+    """Assign three-state secondary structure to an isolated chain with DSSP 4.6.1.
 
     Args:
-        cif_path: 含目标链坐标和临时残基编号的 mmCIF 路径。
-        chain_id: 需要返回二级结构的链名。
+        cif_path: Input mmCIF with target-chain coordinates and temporary
+            residue numbering.
+        chain_id: Chain whose assignments should be returned.
 
     Returns:
-        临时残基标识（编号、空插入码）到 helix、strand 或 coil 的映射。
-        DSSP 标记为问号的残基不进入映射。版本不符时返回空字典。
+        A mapping from temporary (residue number, empty insertion code) pairs
+        to helix, strand, or coil. Residues reported as unknown ("?") are
+        omitted. An unexpected DSSP version yields an empty dictionary.
 
     Raises:
-        FileNotFoundError: 找不到 mkdssp 可执行文件。
-        subprocess.CalledProcessError: mkdssp 执行失败。
-        ValueError: 输出中的残基编号无法解析。
+        FileNotFoundError: The mkdssp executable cannot be found.
+        subprocess.CalledProcessError: mkdssp exits unsuccessfully.
+        ValueError: A residue number in the output cannot be parsed.
     """
     chemistry = _TOOLS / "chemistry"
     bundled = chemistry / "Library" / "bin" / "mkdssp.exe"

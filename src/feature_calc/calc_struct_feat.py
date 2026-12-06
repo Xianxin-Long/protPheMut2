@@ -21,14 +21,16 @@ _MAX_ASA = residue_sasa_scales["Wilke"]
 
 
 def _run_surface(tool, path):
-    """在指定结构上运行表面积或二级结构工具，提取 A 链的结果。
+    """Run a surface-area or secondary-structure tool and extract chain A results.
 
     Args:
-        tool: 接受结构路径和链标识的残基级计算函数。
-        path: 单链或复合物的临时 mmCIF 文件路径。
+        tool: Function that takes a structure path and a chain ID and returns
+            residue-level values.
+        path: Temporary mmCIF file for the isolated chain or the complex.
 
     Returns:
-        以临时残基标识为键的计算结果；读写、子进程或解析出错时返回空字典。
+        Values keyed by temporary residue ID, or an empty dictionary if file
+        access, tool execution, or parsing fails.
     """
     try:
         return tool(path, "A")
@@ -57,17 +59,21 @@ class StructEncoder:
         low_confidence_sites: Collection[int] = (),
         interface_reliable: bool = True,
     ) -> None:
-        """载入突变记录并设置结构、残基映射和置信度筛选条件。
+        """Load mutations and configure the structure, residue map, and site filters.
 
         Args:
-            path: 突变文件路径，每行包含标识符和形如 A42V 的替换。
-            pdb_path: 野生型 PDB 或 mmCIF 文件路径，缺失时 S01–S06 均为 NaN。
-            mapping_path: 参考位置到作者残基编号与插入码的映射 CSV 路径。
-            chain_a: 携带突变的目标链在结构文件中的作者链标识。
-            chain_b: 互作链的作者链标识。单体可省略此项。
-            reference_fasta: 可选的参考 FASTA，用第一条序列核对野生型残基。
-            low_confidence_sites: 跳过特征赋值的参考位点，从 1 开始编号。
-            interface_reliable: 是否使用互作链计算 S04–S06。
+            path: Mutation file with an identifier and a substitution such as
+                A42V on each line.
+            pdb_path: Wild-type PDB or mmCIF file. S01–S06 are NaN if the
+                structure is unavailable.
+            mapping_path: CSV mapping reference positions to author residue
+                numbers and insertion codes.
+            chain_a: Author chain ID of the target chain carrying the mutations.
+            chain_b: Author chain ID of the interaction partner. Omit for a monomer.
+            reference_fasta: Optional FASTA whose first sequence is used to
+                check the wild-type residue at each site.
+            low_confidence_sites: One-based reference positions to label with NaN.
+            interface_reliable: Whether to use the partner chain for S04–S06.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
@@ -79,19 +85,20 @@ class StructEncoder:
         self.read_mutations(path)
 
     def read_mutations(self, path: str | Path) -> None:
-        """按文件顺序替换编码器中的突变记录。
+        """Replace the current mutation records in file order.
 
         Args:
-            path: 每行包含标识符和一个单氨基酸替换的文本文件路径。
+            path: Text file with an identifier and one amino acid substitution per line.
         """
         self.mutations = read_mutations(path)
 
     def _site_features(self):
-        """为具有观测坐标且野生型匹配的待编码位点计算结构特征。
+        """Compute features for mapped sites with a matching wild-type residue.
 
         Returns:
-            以（参考位置，野生型氨基酸）为键、以 S01–S06 字典为值的映射。
-            缺少结构或映射文件以及没有合格位点时返回空字典。
+            S01–S06 feature dictionaries keyed by (reference position, wild-type
+            residue). The result is empty if the structure or map is unavailable
+            or no requested site passes the filters.
         """
         if self.pdb_path is None or self.mapping_path is None:
             return {}

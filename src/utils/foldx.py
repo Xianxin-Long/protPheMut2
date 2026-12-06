@@ -1,4 +1,4 @@
-"""运行 FoldX 5.1，并从同一轮的突变型和野生型结构中提取配对能量。"""
+"""Run FoldX 5.1 and extract paired energies for mutant and wild-type models."""
 
 from collections import Counter
 import csv
@@ -24,13 +24,13 @@ _AA = {**protein_letters_3to1, "H1S": "H", "H2S": "H", "H3S": "H"}
 
 
 def _number(text):
-    """解析 FoldX 表格中的有限数值。
+    """Parse a finite numeric score from a FoldX table.
 
     Args:
-        text: 分数字段的内容，缺失时可为 None。
+        text: Score field from the table, or None for a missing field.
 
     Returns:
-        有限浮点数；字段缺失、无法解析或非有限时返回 None。
+        The score as a float, or None for missing, invalid, or nonfinite values.
     """
     try:
         value = float(text)
@@ -40,15 +40,17 @@ def _number(text):
 
 
 def _scores(path, column, groups=None):
-    """按模型文件名索引 FoldX 表格中指定列的分数。
+    """Read a FoldX score column and index its values by model filename.
 
     Args:
-        path: FoldX 输出表路径。
-        column: 要读取的能量列名。
-        groups: 可选的链组对，按顺序匹配 Group1 和 Group2。
+        path: Path to the FoldX output table.
+        column: Name of the energy column to read.
+        groups: Optional pair of chain groups to match against Group1 and Group2
+            in order.
 
     Returns:
-        模型文件名到分数的字典；重复模型名或无效分数对应 None，缺少文件时为空。
+        A dictionary mapping model filenames to scores. Duplicate filenames
+        and invalid scores map to None. A missing file yields an empty mapping.
     """
     scores = {}
     if path.is_file():
@@ -63,17 +65,18 @@ def _scores(path, column, groups=None):
 
 
 def _model_hash(path, aa, chain, site, chains):
-    """检查模型链组成及指定位点的重原子，并计算文件摘要。
+    """Hash a model after checking its chains and the heavy atoms at one site.
 
     Args:
-        path: FoldX 模型的 PDB 文件路径。
-        aa: 目标位点应有的单字母氨基酸代码。
-        chain: 目标位点的工具链名。
-        site: PDB 残基编号及可选插入码组成的字符串。
-        chains: 模型中应出现的全部工具链名集合。
+        path: Path to the model PDB file.
+        aa: Expected one-letter amino acid code at the target site.
+        chain: Tool chain ID of the target site.
+        site: PDB residue number and optional insertion code as a string.
+        chains: Set of all tool chain IDs expected in the model.
 
     Returns:
-        通过检查的模型文件的 SHA-256 十六进制摘要；文件缺失或检查失败时返回 None。
+        The hexadecimal SHA-256 digest, or None if the file is absent or the
+        expected chains, residue identity, coordinates, or atoms fail validation.
     """
     if not path.is_file():
         return None
@@ -93,15 +96,17 @@ def _model_hash(path, aa, chain, site, chains):
 
 
 def _verified_dif(wt, mut, dif):
-    """按 FoldX 各字段独立保留六位有效数字的误差核对能量差。
+    """Check a FoldX energy difference against the independently rounded Raw totals.
 
     Args:
-        wt: 野生型的 Raw 总能量。
-        mut: 突变型的 Raw 总能量。
-        dif: FoldX 的 Dif 表中报告的能量差。
+        wt: Wild-type total energy from the Raw table.
+        mut: Mutant total energy from the Raw table.
+        dif: Energy difference reported in the Dif table.
 
     Returns:
-        与突变型减野生型一致的 Dif 值；存在缺失分数或超出舍入容差时返回 None。
+        The reported difference if it agrees with mutant minus wild type within
+        the six-significant-digit rounding tolerance, otherwise None. Missing
+        scores also yield None.
     """
     if None in (wt, mut, dif):
         return None
@@ -110,21 +115,24 @@ def _verified_dif(wt, mut, dif):
 
 
 def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None):
-    """逐轮核对 PdbList 中的五对野生型和突变型模型并提取能量差。
+    """Read five same-run model pairs from a FoldX build and score each usable pair.
 
     Args:
-        folder: 本次突变的模型及分数表所在目录。
-        stem: BuildModel 输入 PDB 的文件名主体。
-        substitution: 含野生型、链名、位点和突变型的 FoldX 替换字符串。
-        binding: 为真时使用两组链的相互作用能，为假时使用总能量。
-        groups: 按 Group1、Group2 排列的工具链名字符串对。
-        model_names: BuildModel 的 PdbList 中按行列出的模型文件名。
-        recheck: 可选回调，接收目录和模型文件名对，在总能量核对失败时依次
-            重算野生型和突变型能量。
+        folder: Directory containing model PDB files and score tables.
+        stem: Filename stem of the input PDB used by BuildModel.
+        substitution: FoldX substitution string giving the wild type, chain,
+            residue position, and mutant.
+        binding: Whether to use interaction energies between the two chain
+            groups. Otherwise, use total energies.
+        groups: Tool chain strings for Group1 and Group2, in that order.
+        model_names: Model filenames listed in the BuildModel PdbList.
+        recheck: Optional callback taking the directory and a pair of model
+            filenames. It recomputes wild-type and mutant total energies in
+            that order when the original scores cannot be verified.
 
     Returns:
-        按运行编号排列的五条记录。可用的配对保存模型摘要、能量及差值来源，
-        未取得有效配对差值的记录以 None 表示 delta。
+        Five records in run order. Usable pairs include model hashes, energies,
+        and the source of the difference. An unavailable difference is None.
     """
     listed = Counter(model_names)
     chains = set("".join(groups) if binding else groups[0])
@@ -165,37 +173,38 @@ def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None
 
 
 def _relative(path, cwd):
-    """将路径写成相对于工作目录、以正斜杠分隔的形式。
+    """Format a path for FoldX relative to its working directory.
 
     Args:
-        path: 要传给 FoldX 的目标路径。
-        cwd: 运行 FoldX 的工作目录。
+        path: Target path to pass to FoldX.
+        cwd: Working directory of the FoldX command.
 
     Returns:
-        相对于 cwd 的路径字符串。
+        The relative path as a string with forward slashes.
     """
     return Path(os.path.relpath(path, cwd)).as_posix()
 
 
 class FoldX:
-    """管理 FoldX 5.1 的结构修复、配对建模和能量计算。
+    """Run structure repair, paired modeling, and energy calculations with FoldX 5.1.
 
     Attributes:
-        executable: FoldX 可执行文件的绝对路径。
-        metadata: 版本、可执行文件摘要和计算参数，修复后还包含资源文件摘要。
+        executable: Absolute path to the FoldX executable.
+        metadata: Version, executable hash, and calculation options. After
+            repair, this also includes hashes of the resource files.
     """
 
     def __init__(self, executable: str | Path | None = None) -> None:
-        """定位 FoldX 可执行文件并核对版本。
+        """Locate FoldX and verify that it reports version 5.1.
 
         Args:
-            executable: 指定的程序名或路径。省略时优先使用 Windows 随附文件，
-                否则在系统搜索路径中查找 foldx。
+            executable: Optional program name or path. By default, use the bundled
+                Windows executable when available, then look for foldx on PATH.
 
         Raises:
-            FileNotFoundError: 无法找到可执行文件。
-            subprocess.CalledProcessError: FoldX 帮助命令执行失败。
-            ValueError: 帮助输出未包含所需的 FoldX 5.1 版本标识。
+            FileNotFoundError: The executable cannot be found.
+            subprocess.CalledProcessError: The FoldX help command fails.
+            ValueError: The help output lacks the expected FoldX 5.1 banner.
         """
         command = executable or (_BUNDLED if os.name == "nt" and _BUNDLED.is_file() else "foldx")
         self.executable = Path(shutil.which(str(command)) or command).resolve()
@@ -210,14 +219,14 @@ class FoldX:
                          "conditions": list(_CONDITIONS), "build_options": list(_BUILD)}
 
     def _command(self, folder, source, cwd, command, options):
-        """执行 FoldX 子命令并保存实际使用的参数。
+        """Run a FoldX command and save its arguments in the output directory.
 
         Args:
-            folder: 保存原始计算结果和命令参数的目录。
-            source: 输入 PDB 文件所在的目录。
-            cwd: FoldX 的工作目录。
-            command: FoldX 子命令名。
-            options: 附加到固定计算条件之后的命令行参数。
+            folder: Directory for raw results and the command record.
+            source: Directory containing input PDB files.
+            cwd: Working directory for the FoldX process.
+            command: FoldX command name.
+            options: Additional arguments following the fixed calculation settings.
         """
         args = [str(self.executable), f"--command={command}", f"--pdb-dir={_relative(source, cwd)}/",
                 f"--output-dir={_relative(folder, cwd)}/", *_CONDITIONS, *options]
@@ -226,13 +235,13 @@ class FoldX:
         subprocess.run(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
     def repair(self, folder: Path) -> Path | None:
-        """修复分支目录下的 input.pdb，并记录所用资源文件的摘要。
+        """Repair input.pdb and record the hashes of the FoldX resource files.
 
         Args:
-            folder: 存放待修复结构和修复结果的分支目录。
+            folder: Branch directory containing the input and repair output.
 
         Returns:
-            修复后 input_Repair.pdb 的路径；未生成该文件时返回 None。
+            Path to input_Repair.pdb, or None if the file was not produced.
         """
         cwd = folder.parent / "foldx_resources"
         cwd.mkdir(exist_ok=True)
@@ -244,14 +253,14 @@ class FoldX:
         return repaired if repaired.is_file() else None
 
     def _batch(self, folder, source, command, models, options=()):
-        """写出模型清单并批量执行指定的 FoldX 命令。
+        """Write a list of models and run a FoldX command on the batch.
 
         Args:
-            folder: 保存模型清单、日志和分数表的目录。
-            source: 清单中各 PDB 模型所在的目录。
-            command: FoldX 子命令名。
-            models: 要处理的 PDB 模型文件名序列。
-            options: 除模型清单外的额外命令行参数。
+            folder: Directory for the model list, command record, and score tables.
+            source: Directory containing the listed PDB models.
+            command: FoldX command name.
+            models: PDB model filenames to process.
+            options: Additional arguments to pass with the model list.
         """
         cwd = source.parent.parent / "foldx_resources"
         listing = folder / f"{command}_models.txt"
@@ -259,14 +268,14 @@ class FoldX:
         self._command(folder, source, cwd, command, [f"--pdb-list={_relative(listing, cwd)}", *options])
 
     def _stability(self, folder, names):
-        """在 Raw 与 Dif 不一致时，对同一对模型坐标重新计算总能量。
+        """Recompute total energies on the same coordinates when Raw and Dif disagree.
 
         Args:
-            folder: 原始配对模型所在目录。
-            names: 野生型和突变型的 PDB 文件名，按此顺序给出。
+            folder: Directory containing the original paired models.
+            names: Wild-type and mutant PDB filenames, in that order.
 
         Returns:
-            与输入文件顺序一致的两个总能量；对应分数缺失或无效时为 None。
+            Two total energies in input order, with None for an unavailable score.
         """
         out = folder / "stability" / Path(names[1]).stem
         out.mkdir(parents=True, exist_ok=True)
@@ -281,20 +290,23 @@ class FoldX:
 
     def model(self, folder: Path, repaired: Path, substitution: str, *, binding: bool,
               groups: tuple[str, str]) -> list[dict]:
-        """为一个替换构建五对模型，按选定分支计算配对能量差。
+        """Build five model pairs for one substitution and score their energy differences.
 
         Args:
-            folder: 保存本次替换的命令、坐标、日志和分数表的目录。
-            repaired: 修复后的输入 PDB 路径。
-            substitution: 由野生型、工具链名、位点及突变型拼成的 FoldX 替换字符串。
-            binding: 为真时计算链组间相互作用能差，为假时核对总能量差。
-            groups: 按 Group1、Group2 排列的工具链名字符串对。
+            folder: Directory for commands, coordinates, and score tables.
+            repaired: Path to the repaired input PDB.
+            substitution: FoldX string containing the wild type, tool chain ID,
+                residue position, and mutant.
+            binding: Whether to score changes in chain-group interaction energy.
+                Otherwise, verify total energy differences.
+            groups: Tool chain strings for Group1 and Group2, in that order.
 
         Returns:
-            五轮配对的模型文件名和评分记录，无可用配对差值时 delta 为 None。
+            Five records with paired model filenames and scores. A record has a
+            delta of None when the paired difference is unavailable.
 
         Raises:
-            FileNotFoundError: BuildModel 未生成所需的 PdbList 文件。
+            FileNotFoundError: BuildModel did not produce the required PdbList file.
         """
         folder.mkdir(parents=True, exist_ok=True)
         cwd = repaired.parent.parent / "foldx_resources"
