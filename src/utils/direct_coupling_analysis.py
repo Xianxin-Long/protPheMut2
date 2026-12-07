@@ -25,7 +25,8 @@ class DCASettings:
     Attributes:
         lambda_h: Positive regularization coefficient for single-site fields.
         lambda_j: Positive regularization coefficient for pairwise couplings.
-        max_iterations: Maximum number of optimizer iterations, a positive integer.
+        max_iterations: Maximum number of optimizer iterations. Zero lets plmc
+            run without an iteration cap.
         num_threads: Number of OpenMP threads used by plmc, a positive integer.
         plmc_path: Path to the executable. When omitted, use the bundled binary
             if present, then look for plmc on PATH.
@@ -39,7 +40,7 @@ class DCASettings:
 
     lambda_h: float = 0.01
     lambda_j: float = 16.0
-    max_iterations: int = 200
+    max_iterations: int = 0
     num_threads: int = 1
     plmc_path: str | Path | None = None
     min_neff_per_column: float | None = None
@@ -181,7 +182,7 @@ def _fit_plmc(
         plmc_path: Executable path. When omitted, try the bundled binary, then PATH.
         lambda_h: Regularization coefficient for single-site fields.
         lambda_j: Regularization coefficient for pairwise couplings.
-        max_iterations: Maximum number of optimizer iterations.
+        max_iterations: Maximum number of optimizer iterations, or zero for no cap.
         num_threads: Number of OpenMP threads allocated to plmc.
 
     Returns:

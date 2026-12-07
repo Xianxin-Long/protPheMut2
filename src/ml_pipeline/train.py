@@ -1,10 +1,4 @@
-"""Tune and refit the four base models, then fit grouped stacking.
-
-Returned estimators retain their selected hyperparameters when sklearn clones
-them for stacking. The SVM rebuilds grouped calibration folds on every fit;
-train_stacking routes each fitting subset's groups without using them as features.
-X_train and y_train are NumPy arrays; all split indices are positional.
-"""
+"""Tune four base models and stack their frozen-fold out-of-fold probabilities."""
 
 from collections.abc import Callable, Iterable
 
@@ -18,12 +12,13 @@ from sklearn import ensemble
 from sklearn import impute
 from sklearn import linear_model
 from sklearn import metrics
-from sklearn import model_selection
 from sklearn import pipeline
 from sklearn import preprocessing
 from sklearn import svm
 from sklearn.utils.validation import check_is_fitted
 import xgboost
+
+from .data import calibration_seed, calibration_split
 
 
 def _make_pipeline(estimator, *, standardize: bool = False):
@@ -43,51 +38,46 @@ def _make_pipeline(estimator, *, standardize: bool = False):
     return pipeline.make_pipeline(*steps, estimator)
 
 
-class GroupedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
-    """Cloneable RBF-SVM with fit-local grouped sigmoid probability calibration.
+class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
+    """Fit an RBF-SVM with two-fold, fit-local stratified sigmoid calibration."""
 
-    Only hyperparameters are constructor arguments. Pass groups to each fit,
-    aligned with that call's X/y; sklearn metadata routing slices them for OOF
-    fits. Calibration indices live in calibrator_ and are never cloned.
-    Prediction needs only the original feature columns, without site labels.
-    """
-
-    __metadata_request__fit = {"groups": True}
+    __metadata_request__fit = {"fold_membership": True}
 
     def __init__(
-        self, C: float = 1.0, gamma: str | float = "scale",
+        self, C: float = 1.0, gamma: str | float = "scale", random_state: int = 42,
     ):
         """Set the RBF-SVM hyperparameters used for each fit.
 
         Args:
             C: Inverse regularization strength of the SVM.
             gamma: RBF kernel coefficient or a gamma selection mode supported by SVC.
+            random_state: Seed for this fitting subset's calibration folds.
         """
         self.C = C
         self.gamma = gamma
+        self.random_state = random_state
 
-    def fit(self, X, y, *, groups=None):
-        """Calibrate the SVM on out-of-fold scores from two site-grouped folds.
+    def fit(self, X, y, *, fold_membership=None):
+        """Calibrate from stratified out-of-fold scores on the supplied rows.
 
         Args:
             X: Two-dimensional feature matrix for the current training subset.
             y: Class labels aligned with the feature rows.
-            groups: Required site identifier for each training row.
+            fold_membership: Optional row-by-fold indicator matrix sliced by stacking.
 
         Returns:
             This estimator with a fitted SVM and sigmoid probability calibrator.
 
         Raises:
-            ValueError: If the training subset contains fewer than two classes.
+            ValueError: If a two-fold calibration cannot represent all classes.
         """
-        sites = np.asarray(groups)
-        classes = np.unique(y)
-        if len(classes) < 2:
-            raise ValueError("SVM calibration requires at least two classes.")
-        splitter = model_selection.StratifiedGroupKFold(
-            n_splits=2, shuffle=True,
-        )
-        folds = list(splitter.split(X, y, sites))
+        seed = self.random_state
+        if fold_membership is not None:
+            held_out = np.flatnonzero(~np.asarray(fold_membership).any(axis=0))
+            if held_out.size:
+                seed += int(held_out[0]) + 1
+        folds = calibration_split(y, seed)
+        # In sklearn 1.9 the default disables SVC's deprecated internal calibrator.
         raw_svm = _make_pipeline(svm.SVC(
             C=self.C, gamma=self.gamma, kernel="rbf",
             decision_function_shape="ovr",
@@ -137,29 +127,6 @@ class GroupedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
         return tags
 
 
-class _StackingLogisticRegression(linear_model.LogisticRegression):
-    """L2 meta-classifier that accepts, but does not learn from, site metadata.
-
-    sklearn 1.9 forwards the original stacking fit metadata to the final
-    estimator as well. Only the base SVM uses groups; the LR fits OOF columns.
-    """
-
-    def fit(self, X, y, sample_weight=None, *, groups=None):
-        """Fit the logistic regression meta-classifier to out-of-fold predictions.
-
-        Args:
-            X: Matrix of out-of-fold features produced by the stacking classifier.
-            y: Class labels for the corresponding rows.
-            sample_weight: Optional fitting weight per sample.
-            groups: Site metadata forwarded by stacking and ignored by this estimator.
-
-        Returns:
-            The fitted logistic regression meta-classifier.
-        """
-        del groups
-        return super().fit(X, y, sample_weight=sample_weight)
-
-
 def _select_best_trial(study: optuna.Study) -> optuna.trial.FrozenTrial:
     """Select the lowest-numbered completed trial within 1e-6 of the minimum loss.
 
@@ -202,26 +169,33 @@ def brier_loss(y_true: ArrayLike, proba: ArrayLike) -> float:
 
 def _prepare_cv_splits(
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
-    sites: np.ndarray | None,
+    n_samples: int,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Materialize the folds and check for shared sites when groups are available.
+    """Freeze a partition of training rows for tuning and out-of-fold prediction.
 
     Args:
         cv_splits: Pairs of fit and validation row positions in the training set.
-        sites: Site identifiers aligned with the training rows. None skips the
-            site-overlap check.
+        n_samples: Number of rows in the current training scope.
 
     Returns:
         The fit and validation index pairs in their original order.
 
     Raises:
-        ValueError: If a fold has a site in both its training and validation sets.
+        ValueError: If rows are omitted, repeated or shared within a fold,
+            or validation does not cover each row once.
     """
-    splits = list(cv_splits)
-    if sites is not None:
-        for fold, (fit, valid) in enumerate(splits, start=1):
-            if not set(sites[fit]).isdisjoint(sites[valid]):
-                raise ValueError(f"CV fold {fold} has a site in both training and validation.")
+    splits = [(np.asarray(fit), np.asarray(valid)) for fit, valid in cv_splits]
+    rows = np.arange(n_samples)
+    for fold, (fit, valid) in enumerate(splits, start=1):
+        if any(part.ndim != 1 or not part.size or part.dtype.kind not in "iu"
+               for part in (fit, valid)):
+            raise ValueError(f"CV fold {fold} requires nonempty arrays of row positions.")
+        if not np.array_equal(np.sort(np.concatenate([fit, valid])), rows):
+            raise ValueError(f"CV fold {fold} must partition the training rows without overlap.")
+    if not splits or not np.array_equal(
+        np.sort(np.concatenate([valid for _, valid in splits])), rows
+    ):
+        raise ValueError("CV validation folds must cover every training row exactly once.")
     return splits
 
 
@@ -232,8 +206,6 @@ def _tune_and_refit(
     suggest_params: Callable,
     make_model: Callable,
     n_trials: int,
-    *,
-    groups: ArrayLike | None = None,
 ):
     """Minimize validation-size-weighted Brier loss and refit on all training rows.
 
@@ -242,17 +214,14 @@ def _tune_and_refit(
         X_train: Numeric feature matrix for the complete training set.
         y_train: Integer class labels in row order, indexed by probability column.
         suggest_params: Function mapping an Optuna trial to candidate parameters.
-        make_model: Function taking candidate parameters and the current fit row
-            positions, and returning a fresh classifier.
+        make_model: Function taking candidate parameters and a one-based fold number
+            (zero for the full training set) and returning a fresh classifier.
         n_trials: Number of Optuna trials to run sequentially.
-        groups: Optional site identifiers aligned with training rows, used to
-            check fold separation and passed to the classifier's fit method.
 
     Returns:
         A model fitted on the full training set with the selected parameters.
     """
-    sites = None if groups is None else np.asarray(groups)
-    splits = _prepare_cv_splits(cv_splits, sites)
+    splits = _prepare_cv_splits(cv_splits, len(y_train))
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(n_startup_trials=10),
@@ -271,10 +240,9 @@ def _tune_and_refit(
         params = suggest_params(trial)
         fold_losses = []
         fold_sizes = []
-        for fit_idx, val_idx in splits:
-            model = make_model(params, fit_idx)
-            fit_kwargs = {} if sites is None else {"groups": sites[fit_idx]}
-            model.fit(X_train[fit_idx], y_train[fit_idx], **fit_kwargs)
+        for fold, (fit_idx, val_idx) in enumerate(splits, start=1):
+            model = make_model(params, fold)
+            model.fit(X_train[fit_idx], y_train[fit_idx])
             probabilities = model.predict_proba(X_train[val_idx])
             fold_losses.append(brier_loss(y_train[val_idx], probabilities))
             fold_sizes.append(len(val_idx))
@@ -285,9 +253,8 @@ def _tune_and_refit(
         catch=(ValueError, FloatingPointError),
     )
     best_trial = _select_best_trial(study)
-    model = make_model(best_trial.params, np.arange(len(y_train)))
-    fit_kwargs = {} if sites is None else {"groups": sites}
-    model.fit(X_train, y_train, **fit_kwargs)
+    model = make_model(best_trial.params, 0)
+    model.fit(X_train, y_train)
     return model
 
 
@@ -300,7 +267,7 @@ def train_elastic_net(
     """Tune Elastic Net logistic regression and refit on all training rows.
 
     Args:
-        cv_splits: Fixed grouped fit/validation positions relative to X_train.
+        cv_splits: Fixed stratified fit/validation positions relative to X_train.
         X_train: Numeric training features; NaN is imputed within each fit.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
@@ -322,18 +289,18 @@ def train_elastic_net(
             "l1_ratio": trial.suggest_float("l1_ratio", 0.0, 1.0),
         }
 
-    def make_model(params: dict, fit_idx: np.ndarray) -> pipeline.Pipeline:
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
         """Build an Elastic Net logistic regression pipeline.
 
         Args:
             params: Regularization parameters for logistic regression.
-            fit_idx: Row positions supplied by the tuning routine and unused here.
+            fold: Fold number supplied by the tuning routine and unused here.
 
         Returns:
             An unfitted pipeline with median imputation, scaling, and logistic
             regression.
         """
-        del fit_idx
+        del fold
         # sklearn < 1.8 also requires an explicit Elastic Net penalty.
         legacy = {}
         if tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8):
@@ -352,28 +319,21 @@ def train_rbf_svm(
     y_train: np.ndarray,
     n_trials: int = 50,
     *,
-    groups: ArrayLike,
-) -> GroupedCalibratedSVM:
-    """Tune RBF-SVM with training-only grouped sigmoid probability calibration.
+    random_state: int = 42,
+) -> StratifiedCalibratedSVM:
+    """Tune RBF-SVM with training-only stratified sigmoid calibration.
 
     Args:
-        cv_splits: Fixed grouped CV row positions within X_train.
+        cv_splits: Frozen CV row positions within X_train.
         X_train: Numeric training features, allowing NaN.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
-        groups: Required site values aligned with the training rows.
+        random_state: Split seed used to derive each fitting scope's calibration seed.
 
     Returns:
-        Fitted GroupedCalibratedSVM with the selected SVM parameters.
-        Two-fold grouped scores train sigmoid mappings; preprocessing and raw
-        SVM are then refitted on the full current training partition. Multiclass
-        OvR sigmoid probabilities are normalized to sum to one.
-
-        Use train_stacking(..., groups=...) to refit clones on grouped OOF
-        subsets. Each clone rebuilds calibration folds from its own fit groups.
+        A fitted two-fold sigmoid-calibrated SVM with the selected parameters.
+        Each fit reconstructs its calibration folds from its own subset.
     """
-    sites = np.asarray(groups)
-
     def suggest_params(trial: optuna.Trial) -> dict:
         """Sample the regularization and kernel settings for the RBF-SVM.
 
@@ -390,22 +350,20 @@ def train_rbf_svm(
             ),
         }
 
-    def make_model(params: dict, fit_idx: np.ndarray):
-        """Build an SVM that creates site-grouped calibration folds at fit time.
+    def make_model(params: dict, fold: int) -> StratifiedCalibratedSVM:
+        """Build an SVM with a deterministic calibration seed for the given fold.
 
         Args:
             params: Regularization and RBF kernel settings for the SVM.
-            fit_idx: Row positions supplied by the tuning routine. The estimator
-                receives group identifiers when fit is called.
+            fold: One-based CV fold number or zero for the full training set.
 
         Returns:
-            An unfitted GroupedCalibratedSVM with the candidate hyperparameters.
+            A fresh calibrated classifier with the candidate hyperparameters.
         """
-        del fit_idx
-        return GroupedCalibratedSVM(**params)
+        return StratifiedCalibratedSVM(**params, random_state=calibration_seed(random_state, fold))
 
     return _tune_and_refit(cv_splits, X_train, y_train, suggest_params,
-                          make_model, n_trials, groups=sites)
+                          make_model, n_trials)
 
 
 def train_extra_trees(
@@ -417,7 +375,7 @@ def train_extra_trees(
     """Tune 500-tree ExtraTrees with fold-local median imputation, then refit.
 
     Args:
-        cv_splits: Fixed grouped CV row positions within X_train.
+        cv_splits: Fixed stratified CV row positions within X_train.
         X_train: Numeric training features, allowing NaN.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
@@ -444,17 +402,17 @@ def train_extra_trees(
             "max_depth": trial.suggest_categorical("max_depth", [5, 10, None]),
         }
 
-    def make_model(params: dict, fit_idx: np.ndarray) -> pipeline.Pipeline:
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
         """Build a pipeline with 500 extremely randomized trees.
 
         Args:
             params: Tree structure settings for ExtraTreesClassifier.
-            fit_idx: Row positions supplied by the tuning routine and unused here.
+            fold: Fold number supplied by the tuning routine and unused here.
 
         Returns:
             An unfitted pipeline with median imputation and an Extra Trees classifier.
         """
-        del fit_idx
+        del fold
         return _make_pipeline(ensemble.ExtraTreesClassifier(
             **params, n_estimators=500,
             class_weight=None, n_jobs=1,
@@ -473,7 +431,7 @@ def train_xgboost(
     """Tune binary/multiclass XGBoost without early stopping, then refit.
 
     Args:
-        cv_splits: Fixed grouped CV row positions within X_train.
+        cv_splits: Fixed stratified CV row positions within X_train.
         X_train: Numeric training features, allowing NaN.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
@@ -509,18 +467,17 @@ def train_xgboost(
             ),
         }
 
-    def make_model(params: dict, fit_idx: np.ndarray) -> pipeline.Pipeline:
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
         """Build an XGBoost pipeline for the training set's number of classes.
 
         Args:
             params: Candidate hyperparameters for XGBClassifier.
-            fit_idx: Row positions supplied by the tuning routine. Objective selection
-                uses the class count of the complete training set.
+            fold: Fold number supplied by the tuning routine and unused here.
 
         Returns:
             An unfitted pipeline with median imputation and an XGBoost classifier.
         """
-        del fit_idx
+        del fold
         objective_params = {"objective": "binary:logistic"}
         if n_classes > 2:
             objective_params = {
@@ -535,57 +492,58 @@ def train_xgboost(
                           make_model, n_trials)
 
 
+class _StackingLogisticRegression(linear_model.LogisticRegression):
+    """Fit the meta-model on probability columns while sklearn forwards fit metadata."""
+
+    def fit(self, X, y, sample_weight=None, *, fold_membership=None):
+        """Fit a logistic regression on out-of-fold base probabilities.
+
+        Args:
+            X: Out-of-fold probability columns.
+            y: Class labels aligned with the rows.
+            sample_weight: Optional per-row fitting weights.
+            fold_membership: Fold identifiers routed to the SVM by sklearn.
+
+        Returns:
+            Fitted meta-classifier.
+        """
+        return super().fit(X, y, sample_weight=sample_weight)
+
+
 def train_stacking(
     estimators: list,
     X_train: np.ndarray,
     y_train: np.ndarray,
     *,
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
-    groups: ArrayLike,
     n_jobs: int = -1,
 ) -> ensemble.StackingClassifier:
-    """Fit grouped OOF stacking with a fixed L2 logistic-regression meta-model.
-
-    Base models retain their selected hyperparameters and generate OOF
-    features using the supplied folds. The meta-model uses C=1.0 without
-    tuning. Metadata routing is enabled only inside this call; site labels
-    never become features.
+    """Fit the meta LR on probabilities from the frozen variant-stratified folds.
 
     Args:
-        estimators: Named (name, model) pairs with selected base-model
-            hyperparameters, such as outputs of the four train_* functions.
-        X_train: Numeric training feature array, allowing NaN.
-        y_train: Integer label array with values 0..K-1 in class order.
-        cv_splits: Frozen grouped fit/validation positions within X_train.
-            Validation folds must partition the rows. Each training fold
-            needs enough sites/classes for any SVM calibration.
-        groups: Site values aligned with the training rows. A site shared
-            between a fold's training and validation rows raises ValueError.
-        n_jobs: Number of parallel stacking jobs; -1 uses all processors.
+        estimators: Named classifiers with selected hyperparameters.
+        X_train: Numeric training feature matrix in frozen variant order.
+        y_train: Integer labels in the predefined class order.
+        cv_splits: Fit/validation positions relative to this training set.
+        n_jobs: Number of parallel stacking jobs.
 
     Returns:
-        Fitted StackingClassifier with base models refitted on all rows and
-        a meta-model trained on OOF features. Predictions require only
-        feature arrays.
+        Stacking classifier whose base models were refitted on all training rows.
     """
-    sites = np.asarray(groups)
-    splits = _prepare_cv_splits(cv_splits, sites)
-
+    splits = _prepare_cv_splits(cv_splits, len(y_train))
     stack = ensemble.StackingClassifier(
         estimators=estimators,
-        final_estimator=_StackingLogisticRegression(
-            C=1.0, solver="lbfgs", max_iter=2000,
-        ),
-        cv=splits,
-        stack_method="predict_proba",
-        passthrough=False,
-        n_jobs=n_jobs,
+        final_estimator=_StackingLogisticRegression(C=1.0, solver="lbfgs", max_iter=2000),
+        cv=splits, stack_method="predict_proba", passthrough=False, n_jobs=n_jobs,
     )
-
     with sklearn.config_context(enable_metadata_routing=True):
-        # Passing unrequested metadata fails when no base estimator uses groups.
-        uses_groups = stack.get_metadata_routing().consumes("fit", ["groups"])
-        fit_kwargs = {"groups": sites} if uses_groups else {}
-        stack.fit(X_train, y_train, **fit_kwargs)
-
+        if stack.get_metadata_routing().consumes("fit", ["fold_membership"]):
+            # sklearn slices these rows for each OOF fit. Its absent column
+            # identifies the held-out fold without adding an input feature.
+            membership = np.zeros((len(y_train), len(splits)), dtype=bool)
+            for column, (_, valid) in enumerate(splits):
+                membership[valid, column] = True
+            stack.fit(X_train, y_train, fold_membership=membership)
+        else:
+            stack.fit(X_train, y_train)
     return stack
