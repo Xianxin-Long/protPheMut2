@@ -1,4 +1,4 @@
-"""Prepare FoldX input coordinates and map tool residue IDs to author IDs."""
+"""Prepare energy calculation inputs and map tool residue IDs to author IDs."""
 
 import csv
 from itertools import accumulate, pairwise
@@ -29,7 +29,7 @@ def missing_heavy_atoms(aa, atoms):
 
     Args:
         aa: One-letter amino acid code.
-        atoms: Atom names present in the experimental or FoldX coordinates.
+        atoms: Atom names present in the experimental or modeled coordinates.
 
     Returns:
         Missing heavy atom names in alphabetical order.
@@ -107,7 +107,7 @@ def prepare_structure(
     pdb_path: Path | None, mapping_path: Path | None, group_a: tuple[str, ...],
     group_b: tuple[str, ...], folder: Path,
 ):
-    """Write the residue map and unrepaired FoldX inputs from the first assembly model.
+    """Write the residue map and unrepaired PDB inputs from the first assembly model.
 
     If a reference site maps successfully, write the first chain of group A.
     Also write the complex when group B is specified and both groups are

@@ -1,9 +1,10 @@
-"""Calculate N01–N04 on native NACENpy graphs of five paired G01 models."""
+"""Calculate N01–N04 on NACENpy graphs of paired EvoEF G01 models."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 import csv
+import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import subprocess
 
 from Bio.Data.PDBData import protein_letters_1to3
@@ -11,7 +12,6 @@ from Bio.PDB.PDBExceptions import PDBException
 import networkx as nx
 import numpy as np
 
-from src.utils.foldx import model_pair_names
 from src.utils.mutations import read_mutations
 from src.utils.struct_chains import unique_residue_pairs
 
@@ -27,10 +27,10 @@ _DSSP = Path(__file__).resolve().parents[2] / "tools/bin/mkdssp.cmd"
 
 
 def _read_tool_sites(path: Path) -> dict[tuple[int, str], int]:
-    """Resolve unique target-chain coordinates from a FoldX mapping table.
+    """Resolve unique target-chain coordinates from an energy run's mapping table.
 
     Args:
-        path: Residue mapping exported by the FoldX preparation step.
+        path: Residue mapping exported by the structure preparation step.
 
     Returns:
         Tool numbers keyed by reference position and consistent WT identity.
@@ -63,7 +63,7 @@ def _contact_graph(path: Path, mkdssp: str | Path) -> nx.Graph:
     """Build NACENpy's contact and peptide edges on one G01 model.
 
     Args:
-        path: Single-chain FoldX PDB with tool chain ID A.
+        path: Single-chain model PDB with tool chain ID A.
         mkdssp: DSSP executable for this model.
 
     Returns:
@@ -76,9 +76,6 @@ def _contact_graph(path: Path, mkdssp: str | Path) -> nx.Graph:
     model = next(structure.get_models())
     if set(model.child_dict) != {"A"}:
         return nx.Graph()
-    for residue in model["A"]:
-        if residue.resname in {"H1S", "H2S", "H3S"}:
-            residue.resname = "HIS"
     return nacen.NACEN(structure, residue_dis=7.0, energy_threshold=0.0,
                        weight_type="none", mkdssp=str(mkdssp)).graph
 
@@ -133,16 +130,16 @@ def _pair_delta(wt, mut, wt_node, mut_node):
 
 
 class NetworkEncoder:
-    """Add N01–N04 to input mutation records using the FoldX A branch."""
+    """Add N01–N04 to input mutation records using the G01 single-chain models."""
 
     def __init__(self, path: str | Path, g01_dir: str | Path | None,
                  mapping_path: str | Path | None = None, *, mkdssp: str | Path | None = None) -> None:
-        """Select an existing FoldX run and load its requested substitutions.
+        """Select an existing energy run and load its requested substitutions.
 
         Args:
             path: Two-column mutation file in input order.
-            g01_dir: FoldX run directory or its A subdirectory.
-            mapping_path: FoldX residue_mapping.csv, by default in the run directory.
+            g01_dir: Energy run directory or its A subdirectory.
+            mapping_path: Residue mapping CSV, by default in the run directory.
             mkdssp: DSSP executable or launcher. Defaults to the bundled Windows
                 launcher when present or mkdssp on PATH.
         """
@@ -163,40 +160,40 @@ class NetworkEncoder:
         """
         self.mutations = read_mutations(path)
 
-    def _variant_features(self, record, number):
-        """Average five same-run differences for a mapped substitution.
+    def _variant_features(self, record, number, variants):
+        """Calculate paired model differences for a mapped substitution.
 
         Args:
             record: Mutation record with wild-type and mutant identities.
-            number: Target residue number in the FoldX models.
+            number: Target residue number in the models.
+            variants: Variant records from the EvoEF energy manifest.
 
         Returns:
-            Four means in feature order. A missing pair propagates NaN.
+            Four mutant-minus-WT differences in feature order, or NaN for a missing pair.
         """
-        folder = self.g01_dir / record["mutation"]
         wt_node = f"A:{number}:{protein_letters_1to3.get(record['wt'])}"
         mut_node = f"A:{number}:{protein_letters_1to3.get(record['mut'])}"
         try:
-            listing = (folder / "PdbList_input_Repair.fxout").read_text().splitlines()
-            listed = Counter(PureWindowsPath(line).name for line in listing)
-            deltas = []
-            for run in range(5):
-                wt, mut = model_pair_names("input_Repair", run)
-                if listed[wt] != 1 or listed[mut] != 1:
-                    return _MISSING
-                deltas.append(_pair_delta(_contact_graph(folder / wt, self.mkdssp),
-                                          _contact_graph(folder / mut, self.mkdssp), wt_node, mut_node))
-        except (OSError, ValueError, KeyError, StopIteration, PDBException, subprocess.SubprocessError):
+            branch = variants[record["mutation"]]["G01"]
+            pair, = branch["runs"]
+            folder = self.g01_dir.parent / branch["directory"]
+            wt = _contact_graph(folder / pair["wt"], self.mkdssp)
+            mut = _contact_graph(folder / pair["mut"], self.mkdssp)
+            return _pair_delta(wt, mut, wt_node, mut_node)
+        except (OSError, ValueError, TypeError, KeyError, StopIteration, PDBException, subprocess.SubprocessError):
             return _MISSING
-        return np.mean(deltas, axis=0)
 
     def encode(self) -> None:
         """Write N01–N04 in place, preserving input order and missing values."""
         sites = {}
+        variants = {}
         if self.mapping_path is not None and self.g01_dir is not None:
             try:
-                sites = _read_tool_sites(self.mapping_path)
-            except (OSError, ValueError, KeyError):
+                manifest = json.loads((self.g01_dir.parent / "energy_manifest.json").read_text(encoding="utf-8"))
+                if "evoef" in manifest:
+                    variants = manifest["variants"]
+                    sites = _read_tool_sites(self.mapping_path)
+            except (OSError, ValueError, KeyError, TypeError):
                 pass
 
         scores = {}
@@ -204,5 +201,5 @@ class NetworkEncoder:
             name = record["mutation"]
             if name not in scores:
                 number = sites.get((record["position"], record["wt"]))
-                scores[name] = self._variant_features(record, number) if number is not None else _MISSING
+                scores[name] = self._variant_features(record, number, variants) if number is not None else _MISSING
             record.update(zip(_FEATURES, scores[name]))

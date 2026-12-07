@@ -1,5 +1,6 @@
-"""Create and audit the study's class-stratified splits of unique variants."""
+"""Encode the study's descriptors and split unique variants by disease class."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,6 +9,56 @@ from sklearn import model_selection
 
 
 HOLDOUT_SEEDS = (42, 43, 44, 45, 46)
+_MODEL_FEATURES = frozenset(
+    "E01 E02 E03 E04 P01 P02 P03 P04 P05 P06 S01 S02 S03 S04 S05 S06 "
+    "G01 G02 D01 D02 D03 D04 N01 N02 N03 N04 BLOSUM62".split()
+)
+_DSSP_STATES = ("helix", "strand", "coil", "missing")
+
+
+def encode_features(
+    frame: pd.DataFrame, feature_ids: Sequence[str],
+) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Encode requested model descriptors in row and caller-specified column order.
+
+    Returns the numeric matrix and one logical group ID per encoded column.
+    S02 contributes four indicator columns (helix, strand, coil, missing)
+    with the same group ID. Numeric missing values are left for fold-local
+    imputation. Encoding uses a fixed dictionary and learns no statistics.
+    """
+    ids = (feature_ids,) if isinstance(feature_ids, str) else tuple(feature_ids)
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("Provide a nonempty sequence of distinct model feature IDs.")
+    invalid = set(ids) - _MODEL_FEATURES
+    if invalid:
+        raise ValueError(f"Unknown model feature IDs: {sorted(invalid)}")
+    selected = frame.loc[:, list(ids)]
+    if not selected.columns.is_unique:
+        raise ValueError("A requested model feature appears more than once in the table.")
+
+    columns = []
+    groups = []
+    for feature in ids:
+        values = selected[feature]
+        if not pd.api.types.is_numeric_dtype(values.dtype) or feature == "S02":
+            # Also accept CSVs read with keep_default_na=False.
+            values = values.astype("string").str.strip()
+            values = values.mask(values.str.lower().isin(("", "na", "n/a", "nan", "<na>")))
+        if feature == "S02":
+            states = values.str.lower().fillna("missing")
+            unknown = set(states.unique()) - set(_DSSP_STATES)
+            if unknown:
+                raise ValueError(f"Unknown S02 states: {sorted(unknown)}")
+            for state in _DSSP_STATES:
+                columns.append(states.eq(state).to_numpy(dtype=float))
+                groups.append(feature)
+        else:
+            numeric = pd.to_numeric(values, errors="raise").to_numpy(dtype=float, na_value=np.nan)
+            if np.isinf(numeric).any():
+                raise ValueError(f"Feature {feature} contains an infinite value.")
+            columns.append(numeric)
+            groups.append(feature)
+    return np.column_stack(columns), tuple(groups)
 
 
 @dataclass(frozen=True)
