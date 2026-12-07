@@ -1,6 +1,6 @@
 """Select observed protein heavy atoms and map reference sites to chain residues."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 from pathlib import Path
 
@@ -15,6 +15,48 @@ import numpy as np
 from scripts.residue_mapping import read_fasta_1
 
 
+def unique_residue_pairs(pairs):
+    """Keep residue correspondences that are unique in both directions.
+
+    Args:
+        pairs: Reference position and residue ID pairs. A missing ID is None.
+
+    Returns:
+        A mapping in input order, with None for ambiguous or missing sites.
+        Identical pairs count once, including repeated unmapped records.
+    """
+    distinct = dict.fromkeys(pairs)
+    references = Counter(pos for pos, residue in distinct)
+    residues = Counter(residue for pos, residue in distinct)
+    return {pos: residue if references[pos] == 1 and residues[residue] == 1 else None
+            for pos, residue in distinct}
+
+
+def read_author_mapping(path: str | Path) -> dict[int, tuple[int, str] | None]:
+    """Read a reference-to-author map, preserving missing reference sites.
+
+    Args:
+        path: Mapping CSV produced by residue_mapping.py.
+
+    Returns:
+        Author number and insertion code per reference site, or None when the
+        row is unmapped or its correspondence is ambiguous.
+    """
+    pairs = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            try:
+                pos = int(row["ref_pos"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            try:
+                residue = int(row["struct_resnum"]), (row.get("insertion_code") or "").strip()
+            except (KeyError, TypeError, ValueError):
+                residue = None
+            pairs.append((pos, residue))
+    return unique_residue_pairs(pairs)
+
+
 def mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
     """Map reference positions to observed residues by author number and insertion code.
 
@@ -26,14 +68,12 @@ def mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
         Observed target-chain residues keyed by one-based reference position.
     """
     mapped = {}
-    with open(path, newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            try:
-                number = int(row["struct_resnum"])
-                insertion = (row["insertion_code"] or "").strip() or " "
-                mapped[int(row["ref_pos"])] = target[" ", number, insertion]
-            except (KeyError, ValueError, TypeError):
-                continue
+    for pos, residue in read_author_mapping(path).items():
+        if residue is not None:
+            number, insertion = residue
+            key = (" ", number, insertion or " ")
+            if key in target:
+                mapped[pos] = target[key]
     return mapped
 
 

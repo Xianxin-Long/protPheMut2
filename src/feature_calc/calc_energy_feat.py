@@ -1,7 +1,6 @@
 """Encode FoldX 5.1 stability (G01) and binding (G02) changes in kcal/mol."""
 
-from collections.abc import Collection, Sequence
-from hashlib import sha256
+from collections.abc import Sequence
 import json
 import math
 from pathlib import Path
@@ -74,7 +73,6 @@ class EnergyEncoder:
         chain_a: str | Sequence[str] = "A",
         chain_b: str | Sequence[str] | None = None,
         reference_fasta: str | Path | None = None,
-        low_confidence_sites: Collection[int] = (),
         interface_reliable: bool = True,
         output_dir: str | Path = "output/energy",
         foldx_executable: str | Path | None = None,
@@ -93,8 +91,6 @@ class EnergyEncoder:
                 a monomer.
             reference_fasta: Optional FASTA whose first sequence is used to
                 check the wild-type residue at each site.
-            low_confidence_sites: One-based reference positions to skip when
-                computing energies.
             interface_reliable: Whether to compute G02 when complex input is
                 available.
             output_dir: Parent directory for each run's FoldX files and
@@ -107,7 +103,6 @@ class EnergyEncoder:
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
         self.reference = read_optional_reference(reference_fasta)
-        self.low_confidence_sites = set(low_confidence_sites)
         self.interface_reliable = interface_reliable
         self.output_dir = Path(output_dir)
         self.foldx_executable = foldx_executable
@@ -182,18 +177,15 @@ class EnergyEncoder:
                        "G01": _summary([]), "G02": _summary([])}
             variants[key] = variant
             reference_matches = self.reference is None or self.reference[pos - 1:pos] == wt
-            if (site and site["complete_backbone"] and site["wt"] == wt
-                    and reference_matches and pos not in self.low_confidence_sites):
+            if site and site["complete_backbone"] and site["wt"] == wt and reference_matches:
                 jobs.append(variant)
 
         backend = _call_foldx(FoldX, self.foldx_executable) if jobs else None
         manifest = {
             "unit": "kcal/mol", "difference": "mutant - matched wild type",
             "required_pairs": 5, "sd_ddof": 1, "structure": context,
-            "reference_sequence_sha256": sha256(self.reference.encode()).hexdigest() if self.reference else None,
             "author_chain_groups": [self.group_a, self.group_b], "tool_chain_groups": groups,
             "interface_reliable": self.interface_reliable,
-            "low_confidence_sites": sorted(self.low_confidence_sites),
             "input_order": [r["mutation"] for r in self.mutations], "variants": variants,
             "foldx": backend.metadata if backend else None,
         }

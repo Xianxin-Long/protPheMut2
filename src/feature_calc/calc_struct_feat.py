@@ -1,6 +1,5 @@
 """Encode S01–S06 on the observed coordinates of one WT structure."""
 
-from collections.abc import Collection
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -42,9 +41,8 @@ class StructEncoder:
     """Add S01–S06 in mutation-file order using the first PDB/mmCIF model.
 
     Supply author chain IDs and the one-based reference-to-author mapping.
-    reference_fasta optionally checks WT against the first sequence. Masked
-    sites still contribute atoms to their neighbors. Partner features require
-    a distinct chain B and a reliable interface.
+    reference_fasta optionally checks WT against the first sequence. Partner
+    features require a distinct chain B and a reliable interface.
     """
 
     def __init__(
@@ -56,7 +54,6 @@ class StructEncoder:
         chain_a: str = "A",
         chain_b: str | None = None,
         reference_fasta: str | Path | None = None,
-        low_confidence_sites: Collection[int] = (),
         interface_reliable: bool = True,
     ) -> None:
         """Load mutations and configure the structure, residue map, and site filters.
@@ -72,7 +69,6 @@ class StructEncoder:
             chain_b: Author chain ID of the interaction partner. Omit for a monomer.
             reference_fasta: Optional FASTA whose first sequence is used to
                 check the wild-type residue at each site.
-            low_confidence_sites: One-based reference positions to label with NaN.
             interface_reliable: Whether to use the partner chain for S04–S06.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
@@ -80,7 +76,6 @@ class StructEncoder:
         self.chain_a = chain_a
         self.chain_b = chain_b
         self.reference = read_optional_reference(reference_fasta)
-        self.low_confidence_sites = set(low_confidence_sites)
         self.interface_reliable = interface_reliable
         self.read_mutations(path)
 
@@ -111,8 +106,7 @@ class StructEncoder:
         requested = {(r["position"], r["wt"]) for r in self.mutations}
         positions = {
             pos: wt for pos, wt in requested
-            if pos in mapped and pos not in self.low_confidence_sites
-            and protein_letters_3to1[mapped[pos].resname] == wt
+            if pos in mapped and protein_letters_3to1[mapped[pos].resname] == wt
             and (self.reference is None or self.reference[pos - 1:pos] == wt)
         }
         if not positions:

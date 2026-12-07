@@ -2,7 +2,6 @@
 
 from collections import Counter
 import csv
-from hashlib import sha256
 import json
 import math
 import os
@@ -21,6 +20,20 @@ _CONDITIONS = ("--temperature=298", "--pH=7", "--ionStrength=0.05", "--water=-IG
                "--pdbWaters=false", "--pdbIons=false")
 _BUILD = ("--numberOfRuns=5", "--moveNeighbours=true", "--out-pdb=true")
 _AA = {**protein_letters_3to1, "H1S": "H", "H2S": "H", "H3S": "H"}
+
+
+def model_pair_names(stem, run):
+    """Return the matched filenames for one single-substitution BuildModel run.
+
+    Args:
+        stem: Filename stem of the repaired input PDB.
+        run: Zero-based FoldX run number.
+
+    Returns:
+        A pair of PDB filenames in wild-type, mutant order.
+    """
+    mutant = f"{stem}_1_{run}.pdb"
+    return "WT_" + mutant, mutant
 
 
 def _number(text):
@@ -64,35 +77,49 @@ def _scores(path, column, groups=None):
     return scores
 
 
-def _model_hash(path, aa, chain, site, chains):
-    """Hash a model after checking its chains and the heavy atoms at one site.
+def _pdb_residue(line):
+    """Read a residue identity from a fixed-width PDB atom record.
+
+    Args:
+        line: PDB ATOM record from a FoldX structure.
+
+    Returns:
+        The chain, residue number and insertion-code field together with the
+        residue name, normalized for FoldX histidine protonation states.
+    """
+    name = line[17:20]
+    return line[21:27], _AA.get(name, name)
+
+
+def _valid_model(path, aa, substitution, expected):
+    """Validate a modeled substitution against the repaired WT residue inventory.
 
     Args:
         path: Path to the model PDB file.
         aa: Expected one-letter amino acid code at the target site.
-        chain: Tool chain ID of the target site.
-        site: PDB residue number and optional insertion code as a string.
-        chains: Set of all tool chain IDs expected in the model.
+        substitution: FoldX single-site substitution for this model pair.
+        expected: Residue addresses and identities of the repaired branch.
 
     Returns:
-        The hexadecimal SHA-256 digest, or None if the file is absent or the
-        expected chains, residue identity, coordinates, or atoms fail validation.
+        Whether the file contains the expected residue inventory and the
+        target residue has finite coordinates and all required heavy atoms.
     """
     if not path.is_file():
-        return None
-    data = path.read_bytes()
+        return False
     observed, atoms = set(), set()
-    for line in data.decode("ascii", errors="replace").splitlines():
-        if line.startswith("ATOM  "):
-            atom_chain = line[21:22]
-            observed.add(atom_chain)
-            if atom_chain == chain and line[22:27].strip() == site:
-                if _AA.get(line[17:20]) != aa or any(_number(line[i:i + 8]) is None for i in (30, 38, 46)):
-                    return None
+    chain, site = substitution[1], substitution[2:-1]
+    with path.open(encoding="ascii", errors="replace") as stream:
+        for line in stream:
+            if not line.startswith("ATOM  "):
+                continue
+            address, residue = _pdb_residue(line)
+            if address[:1] == chain and address[1:].strip() == site:
+                if residue != aa or any(_number(line[i:i + 8]) is None for i in (30, 38, 46)):
+                    return False
                 atoms.add(line[12:16].strip())
-    if observed == chains and not missing_heavy_atoms(aa, atoms):
-        return sha256(data).hexdigest()
-    return None
+                residue = substitution[0]  # Compare both models to the repaired WT.
+            observed.add((address, residue))
+    return observed == expected and not missing_heavy_atoms(aa, atoms)
 
 
 def _verified_dif(wt, mut, dif):
@@ -114,7 +141,7 @@ def _verified_dif(wt, mut, dif):
     return dif if abs(mut - wt - dif) <= tolerance + 1e-12 else None
 
 
-def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None):
+def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None, *, repaired=None):
     """Read five same-run model pairs from a FoldX build and score each usable pair.
 
     Args:
@@ -129,28 +156,34 @@ def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None
         recheck: Optional callback taking the directory and a pair of model
             filenames. It recomputes wild-type and mutant total energies in
             that order when the original scores cannot be verified.
+        repaired: Actual BuildModel input PDB. Defaults to the repaired PDB
+            in the branch directory containing the variant folder.
 
     Returns:
-        Five records in run order. Usable pairs include model hashes, energies,
+        Five records in run order. Usable pairs include model filenames, energies,
         and the source of the difference. An unavailable difference is None.
     """
     listed = Counter(model_names)
     chains = set("".join(groups) if binding else groups[0])
+    repaired = repaired if repaired is not None else folder.parent / f"{stem}.pdb"
+    expected = set()
+    if repaired.is_file():
+        with repaired.open(encoding="ascii", errors="replace") as stream:
+            expected = {_pdb_residue(line) for line in stream if line.startswith("ATOM  ")}
+    correct_chains = {address[:1] for address, _ in expected} == chains
     if not binding:
         raw = _scores(folder / f"Raw_{stem}.fxout", "total energy")
         dif = _scores(folder / f"Dif_{stem}.fxout", "total energy")
 
     runs = []
     for run in range(5):
-        mut = f"{stem}_1_{run}.pdb"
-        wt = "WT_" + mut
+        wt, mut = model_pair_names(stem, run)
         row = {"run": run, "wt": wt, "mut": mut, "delta": None}
         runs.append(row)
-        for role, name, aa in (("wt", wt, substitution[0]), ("mut", mut, substitution[-1])):
-            if listed[name] == 1:
-                row[role + "_sha256"] = _model_hash(folder / name, aa, substitution[1],
-                                                    substitution[2:-1], chains)
-        if not (row.get("wt_sha256") and row.get("mut_sha256")):
+        if not correct_chains or listed[wt] != 1 or listed[mut] != 1:
+            continue
+        if not (_valid_model(folder / wt, substitution[0], substitution, expected)
+                and _valid_model(folder / mut, substitution[-1], substitution, expected)):
             continue
 
         if binding:
@@ -190,8 +223,8 @@ class FoldX:
 
     Attributes:
         executable: Absolute path to the FoldX executable.
-        metadata: Version, executable hash, and calculation options. After
-            repair, this also includes hashes of the resource files.
+        metadata: Version, executable path, calculation options and names of
+            the resource files available after repair.
     """
 
     def __init__(self, executable: str | Path | None = None) -> None:
@@ -215,7 +248,6 @@ class FoldX:
         if banner is None:
             raise ValueError("This protocol requires FoldX 5.1")
         self.metadata = {"version": "5.1", "version_banner": banner, "executable": str(self.executable),
-                         "executable_sha256": sha256(self.executable.read_bytes()).hexdigest(),
                          "conditions": list(_CONDITIONS), "build_options": list(_BUILD)}
 
     def _command(self, folder, source, cwd, command, options):
@@ -235,7 +267,7 @@ class FoldX:
         subprocess.run(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
     def repair(self, folder: Path) -> Path | None:
-        """Repair input.pdb and record the hashes of the FoldX resource files.
+        """Repair input.pdb and record the names of the FoldX resource files.
 
         Args:
             folder: Branch directory containing the input and repair output.
@@ -247,8 +279,7 @@ class FoldX:
         cwd.mkdir(exist_ok=True)
         self._command(folder, folder, cwd, "RepairPDB", ["--pdb=input.pdb"])
         resources = [cwd / "rotabase.txt", *(cwd / "molecules").rglob("*")]
-        self.metadata["resources"] = {path.relative_to(cwd).as_posix(): sha256(path.read_bytes()).hexdigest()
-                                      for path in resources if path.is_file()}
+        self.metadata["resources"] = [path.relative_to(cwd).as_posix() for path in resources if path.is_file()]
         repaired = folder / "input_Repair.pdb"
         return repaired if repaired.is_file() else None
 
@@ -320,4 +351,5 @@ class FoldX:
             available = [name for name in names if (folder / name).is_file()]
             if available:
                 self._batch(folder, folder, "AnalyseComplex", available, [f"--analyseComplexChains={','.join(groups)}"])
-        return _runs(folder, repaired.stem, substitution, binding, groups, names, self._stability)
+        return _runs(folder, repaired.stem, substitution, binding, groups, names, self._stability,
+                     repaired=repaired)

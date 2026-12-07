@@ -15,14 +15,13 @@ HYDROPHOBICITY = {
     "T": -0.7, "V":  4.2, "W": -0.9, "Y": -1.3,
 }
 
-# Krigbaum–Komoriya side-chain volume
-# AAindex: KRIW790103
+# Fauchère et al. normalized van der Waals volume (dimensionless), AAindex FAUJ880103.
 SIDE_CHAIN_VOLUME = {
-    "A":  27.5, "C":  44.6, "D":  40.0, "E":  62.0,
-    "F": 115.5, "G":   0.0, "H":  79.0, "I":  93.5,
-    "K": 100.0, "L":  93.5, "M":  94.1, "N":  58.7,
-    "P":  41.9, "Q":  80.7, "R": 105.0, "S":  29.3,
-    "T":  51.3, "V":  71.5, "W": 145.5, "Y": 117.3,
+    "A": 1.00, "C": 2.43, "D": 2.78, "E": 3.78,
+    "F": 5.89, "G": 0.00, "H": 4.66, "I": 4.00,
+    "K": 4.77, "L": 4.00, "M": 4.43, "N": 2.95,
+    "P": 2.72, "Q": 3.95, "R": 6.13, "S": 1.60,
+    "T": 2.60, "V": 3.00, "W": 8.08, "Y": 6.47,
 }
 
 # Simplified side-chain charge: D/E = -1, K/R = +1, all others (including H) = 0.
@@ -75,8 +74,9 @@ class BiophysEncoder:
     def encode(self) -> None:
         """Adds P01-P06 in place, each using the signed difference mut - wt.
 
-        P01 is Kyte-Doolittle hydropathy; P02 is Krigbaum-Komoriya side-chain
-        volume; P03 is simplified charge; P04 is the F/W/Y aromatic indicator.
+        P01 is Kyte-Doolittle hydropathy. P02 is the FAUJ880103 normalized
+        van der Waals volume. P03 is simplified charge. P04 is the F/W/Y
+        aromatic indicator.
         P05 and P06 are Pro and Gly indicators, respectively: introduction is
         +1, removal is -1, and no change is 0. A residue absent from a scale
         gives NaN for that feature.

@@ -1,7 +1,6 @@
 """Prepare FoldX input coordinates and map tool residue IDs to author IDs."""
 
 import csv
-from hashlib import sha256
 from itertools import accumulate, pairwise
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase, digits
@@ -14,7 +13,7 @@ from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from Bio.PDB.Model import Model
 from Bio.PDB.PDBExceptions import PDBConstructionException
 
-from src.utils.struct_chains import _protein_chain
+from src.utils.struct_chains import _protein_chain, read_author_mapping
 
 
 _TOOL_CHAINS = ascii_uppercase + ascii_lowercase + digits
@@ -146,7 +145,6 @@ def prepare_structure(
                if res.id[0] != " " or res.resname not in protein_letters_3to1]
     context = {
         "source_structure": str(pdb_path.resolve()),
-        "structure_sha256": sha256(pdb_path.read_bytes()).hexdigest(),
         "model": model.serial_num, "group_a": list(group_a), "group_b": list(group_b),
         "author_to_tool_chain": chain_ids, "excluded_chains": [
             ch.id for ch in model if ch.id not in chain_ids],
@@ -181,18 +179,13 @@ def prepare_structure(
     if mapping_path is not None and mapping_path.is_file():
         target = {(r["author_number"], r["insertion_code"]): r for r in rows
                   if r["author_chain"] == group_a[0]}
-        with mapping_path.open(newline="", encoding="utf-8") as handle:
-            for entry in csv.DictReader(handle):
-                position = entry.get("ref_pos")
-                number = entry.get("struct_resnum")
-                insertion = (entry.get("insertion_code") or "").strip()
-                try:
-                    pos = int(position)
-                    row = target[int(number), insertion]
-                except (KeyError, TypeError, ValueError):
-                    rows.append({"author_chain": group_a[0], "author_number": number,
-                                 "insertion_code": insertion, "ref_pos": position})
-                    continue
+        for pos, residue in read_author_mapping(mapping_path).items():
+            row = target.get(residue)
+            if row is None:
+                number, insertion = residue or (None, "")
+                rows.append({"author_chain": group_a[0], "author_number": number,
+                             "insertion_code": insertion, "ref_pos": pos})
+            else:
                 row["ref_pos"] = pos
                 sites[pos] = row
     with (folder / context["residue_mapping"]).open("w", newline="", encoding="utf-8") as handle:

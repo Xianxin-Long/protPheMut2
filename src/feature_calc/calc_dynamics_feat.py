@@ -1,6 +1,5 @@
 """Compute GNM and ANM features D01-D04 for Calpha nodes in the wild-type target chain."""
 
-from collections.abc import Collection
 from pathlib import Path
 
 from Bio.Data.PDBData import protein_letters_3to1
@@ -93,9 +92,8 @@ def _node_features(coords: np.ndarray) -> np.ndarray:
 class DynamicsEncoder:
     """Add wild-type chain A dynamics features to mutation records in input order.
 
-    Substitutions at the same reference position share feature values. Observed
-    Calpha atoms at unrequested and low-confidence sites contribute to both models
-    and to whole-chain normalization.
+    Substitutions at the same reference position share feature values. Both models
+    and their whole-chain normalizations use all observed target-chain Calpha atoms.
     """
 
     def __init__(
@@ -106,7 +104,6 @@ class DynamicsEncoder:
         *,
         chain_a: str = "A",
         reference_fasta: str | Path | None = None,
-        low_confidence_sites: Collection[int] = (),
     ) -> None:
         """Load mutations and specify how reference positions map to the wild-type chain.
 
@@ -118,13 +115,11 @@ class DynamicsEncoder:
             chain_a: Author chain ID of the target chain carrying the mutations.
             reference_fasta: Optional FASTA whose first sequence is used to
                 check the wild-type residue at each requested position.
-            low_confidence_sites: One-based reference positions to label with NaN.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
         self.chain_a = chain_a
         self.reference = read_optional_reference(reference_fasta)
-        self.low_confidence_sites = set(low_confidence_sites)
         self.read_mutations(path)
 
     def read_mutations(self, path: str | Path) -> None:
@@ -155,7 +150,6 @@ class DynamicsEncoder:
         for pos, wt in {(r["position"], r["wt"]) for r in self.mutations}:
             residue = mapped.get(pos)
             if (residue is not None and residue.id in node_indices
-                    and pos not in self.low_confidence_sites
                     and protein_letters_3to1[residue.resname] == wt
                     and (self.reference is None or self.reference[pos - 1:pos] == wt)):
                 positions[pos, wt] = node_indices[residue.id]
