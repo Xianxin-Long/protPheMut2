@@ -12,7 +12,8 @@ Python API::
     files = run_colabfold("data/SHP2/SHP2.fasta", "results/SHP2", True, name="SHP2_wt")
 
 Prediction settings match the official AlphaFold2 notebook defaults checked on
-2026-11-03. On Windows the runner automatically uses the installed WSL Python.
+2026-11-03. Predictions use the CPU on macOS and CUDA on Linux and Windows
+(WSL). An existing A3M and cached model weights allow offline prediction.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -60,7 +62,7 @@ _DEFAULTS = {
 def run_colabfold(input_path: str | Path, output_path: str | Path,
                  predict_structure: bool = True,
                  name: str | None = None) -> list[dict[str, str | None]]:
-    """Generate webserver MSA and optionally predict with the local GPU.
+    """Generate or reuse an MSA and optionally predict the structure locally.
 
     Args:
         input_path: FASTA (.fasta/.fa/.faa), sequence CSV/TSV, or an existing A3M.
@@ -242,7 +244,10 @@ def _check_a3m(path):
 
 
 def _configure_runtime(predict_structure):
-    os.environ["JAX_PLATFORMS"] = "cuda,cpu" if predict_structure else "cpu"
+    use_cuda = predict_structure and sys.platform != "darwin"
+    os.environ["JAX_PLATFORMS"] = "cuda,cpu" if use_cuda else "cpu"
+    if predict_structure and not use_cuda:
+        os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(_ROOT / ".cache" / "colabfold-jax"))
     os.environ.setdefault("TF_FORCE_UNIFIED_MEMORY", "1")
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
@@ -262,10 +267,9 @@ def _configure_runtime(predict_structure):
     requests.sessions.Session.request = request_with_timeout
     if predict_structure:
         import jax
-        devices = jax.devices("gpu")
-        if not devices or jax.default_backend() not in ("gpu", "cuda"):
+        if use_cuda and jax.default_backend() not in ("gpu", "cuda"):
             raise RuntimeError("CUDA GPU is unavailable; refusing CPU structure prediction")
-        print(f"Local prediction GPU: {devices}", flush=True)
+        print(f"Local prediction device: {jax.devices()[0]}", flush=True)
 
 
 @contextmanager
@@ -417,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("output_path", type=Path, help="directory for exported A3M and PDB files")
     parser.add_argument(
         "--msa-only", action="store_true",
-        help="generate only MSA files; by default also predict structure (requires a CUDA GPU)",
+        help="generate only MSA files; by default also predict structure (CPU on macOS, CUDA elsewhere)",
     )
     parser.add_argument(
         "--name", help="override the output prefix (default for FASTA: input filename without extension)",
