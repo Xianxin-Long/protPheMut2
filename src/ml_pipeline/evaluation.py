@@ -58,21 +58,17 @@ def macro_curve_xy(
     return (roc_x, roc_y), (pr_x, pr_y)
 
 
-def evaluation(
-    model: StackingClassifier,
-    X_test: np.ndarray,
-    y_test: np.ndarray
+def evaluate_predictions(
+    y_test: np.ndarray, y_pred: np.ndarray, y_proba: np.ndarray, *, n_points: int = 1001,
 ) -> dict:
-    """Evaluate a fitted multiclass stacking classifier on a test set.
+    """Evaluate predicted labels and probabilities for a binary or multiclass test set.
 
     Args:
-        model: Fitted stacking classifier supporting predict and predict_proba.
-            Its probability columns must correspond to integer class labels
-            zero through n_classes - 1 in that order.
-        X_test: Test feature matrix of shape (n_samples, n_features), with the
-            same feature order used when fitting the model.
-        y_test: True integer class labels of shape (n_samples,), aligned with
-            X_test. The test set must contain every class expected by model.
+        y_test: True integer labels of shape (n_samples,), including every class.
+        y_pred: Predicted integer labels in the same row order.
+        y_proba: Predicted probabilities of shape (n_samples, n_classes). Column
+            i is the probability of class i.
+        n_points: Number of points in the uniform ROC grid.
 
     Returns:
         A dictionary containing the following scalar metrics and curve tuples:
@@ -82,14 +78,12 @@ def evaluation(
             AP: Macro-averaged average precision.
             F1: Macro-averaged F1 score.
             ROC: (false_positive_rates, mean_true_positive_rates) arrays from
-                macro_curve_xy, using its default grid size.
+                macro_curve_xy.
             PR: (recall_values, mean_precisions) arrays from macro_curve_xy.
     """
-    y_pred = model.predict(X_test)
-    y_proba = model.predict_proba(X_test)
-    Y = (y_test[:, None] == np.arange(y_proba.shape[1])).astype(int)
+    Y = (np.asarray(y_test)[:, None] == np.arange(y_proba.shape[1])).astype(int)
 
-    roc, pr = macro_curve_xy(Y, y_proba)
+    roc, pr = macro_curve_xy(Y, y_proba, n_points=n_points)
 
     return {
         "MCC": metrics.matthews_corrcoef(y_test, y_pred),
@@ -100,4 +94,17 @@ def evaluation(
         "ROC": roc,
         "PR": pr
     }
+
+
+def evaluation(
+    model: StackingClassifier, X_test: np.ndarray, y_test: np.ndarray, *, n_points: int = 1001,
+) -> dict:
+    """Score a fitted classifier on held-out rows using the requested ROC grid size.
+
+    The test labels must be integer indices in the model's probability-column order.
+    Returns the scalar metrics and ROC/PR curves defined by evaluate_predictions.
+    """
+    return evaluate_predictions(
+        y_test, model.predict(X_test), model.predict_proba(X_test), n_points=n_points,
+    )
 

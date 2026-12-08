@@ -1,6 +1,6 @@
 """Parses alignments and encodes mutation-level evolutionary features.
 
-A3M alignments use ColabFold chain-length metadata. Residues use alphabetical
+A3M complex alignments use ColabFold chain-length metadata. Residues use alphabetical
 amino-acid order, with separate codes for gaps and unknown residues.
 Mutation positions are one-based, while alignment slices are zero-based.
 """
@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from Bio import SeqIO
 import numpy as np
 from src.utils import direct_coupling_analysis as dca
 from src.utils import entropy, log_likelihood_ratio
@@ -97,94 +96,12 @@ class EncodedMSA:
         return end == self.encoded_msa.shape[1]
 
 
-class MSAParser:
-    """Reads a ColabFold A3M alignment and identifies its chain boundaries.
-
-    Attributes:
-        chain_lengths: Chain lengths from the A3M metadata, or None before
-            metadata is read. Valid input must contain this metadata.
-        headers: Sequence headers without their leading greater-than signs.
-        aligned_sequences: Sequences with lowercase insertions and dots removed.
-        chain_slices: Zero-based, half-open (start, end) column boundaries.
-        source: Provenance of the current file as declared by its search job.
-    """
-
-    def __init__(self, path: str, *, source: MSASource = "unverified") -> None:
-        """Loads an alignment and calculates its chain boundaries.
-
-        Args:
-            path: Path to an A3M file containing chain-length metadata.
-            source: Search or export category, independent of the filename.
-        """
-        self.read_a3m(path, source=source)
-        self.calc_chain_slices()
-
-    def read_a3m(self, path: str, *, source: MSASource = "unverified") -> None:
-        """Replaces sequence records and chain lengths with data from an A3M.
-
-        Chain metadata must have the form ``#lengths counts``, where lengths
-        is a comma-separated list of integers. Call calc_chain_slices() after
-        reloading to update the stored chain boundaries.
-
-        Args:
-            path: Path to an A3M file with FASTA-style sequence headers.
-            source: Search or export category for this file. Reloading a parser
-                requires a fresh declaration for the new alignment.
-
-        Raises:
-            OSError: If the alignment file cannot be read.
-            ValueError: If chain metadata cannot be parsed.
-        """
-        with open(path) as alignment_file:
-            lines = list(alignment_file)
-
-        self.chain_lengths = None
-        self.source = source
-        current_header = None
-        sequence_parts = []
-        records = []
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("#"):
-                chain_lengths, counts = line[1:].split()
-                self.chain_lengths = [
-                    int(length) for length in chain_lengths.split(",")
-                ]
-                if source == "independent" and counts != "1":
-                    self.source = "unverified"
-                continue
-            if line.startswith(">"):
-                if current_header is not None:
-                    records.append((current_header, "".join(sequence_parts)))
-                current_header = line[1:]
-                sequence_parts = []
-            else:
-                sequence_parts.append(line)
-        records.append((current_header, "".join(sequence_parts)))
-
-        self.headers = [header for header, _ in records]
-        self.aligned_sequences = [
-            _remove_a3m_insertions(sequence) for _, sequence in records
-        ]
-
-    def calc_chain_slices(self) -> None:
-        """Replaces chain slices using the chain lengths read from metadata."""
-        self.chain_slices = []
-        start = 0
-        for length in self.chain_lengths:
-            end = start + length
-            self.chain_slices.append((start, end))
-            start = end
-
-
 class MSAEncoder:
     """Preprocesses aligned sequences and encodes their residues as integers.
 
     Attributes:
-        headers: Sequence headers in the same order as aligned_sequences.
-        aligned_sequences: Aligned sequences with A3M insertions removed.
+        records: (header, aligned sequence) pairs in input order, with A3M
+            insertions removed.
         chain_slices: Zero-based, half-open (start, end) column boundaries.
         source: Original search or export category.
         source_chain_index: Original index of the first remaining chain.
@@ -192,8 +109,7 @@ class MSAEncoder:
 
     def __init__(
         self,
-        headers: list[str],
-        aligned_sequences: list[str],
+        records: list[tuple[str, str]],
         chain_slices: list[tuple[int, int]],
         *,
         source: MSASource = "unverified",
@@ -201,31 +117,58 @@ class MSAEncoder:
         """Stores sequence records and their chain boundaries for preprocessing.
 
         Args:
-            headers: One header for each aligned sequence.
-            aligned_sequences: Equal-length sequences in header order.
+            records: Headers and their equal-length aligned sequences.
             chain_slices: Zero-based, half-open boundaries for each chain.
             source: Search provenance of these records before chain selection.
         """
-        self.headers = headers
-        self.aligned_sequences = aligned_sequences
+        self.records = records
         self.chain_slices = chain_slices
         self.source = "unverified" if source == "independent" and len(chain_slices) != 1 else source
         self.source_chain_index = 0
 
     @classmethod
-    def from_parser(cls, parser: MSAParser) -> "MSAEncoder":
-        """Create a preprocessor carrying the provenance of a parsed alignment.
+    def from_a3m(cls, path: str | Path, *, source: MSASource = "unverified") -> "MSAEncoder":
+        """Read A3M records and derive chain boundaries from ColabFold metadata.
 
-        Args:
-            parser: Parsed A3M with chain boundaries and a search category.
-
-        Returns:
-            A preprocessor for the complete alignment.
+        Without metadata, an independent or unpaired search uses the aligned
+        query width as a single chain.
         """
-        return cls(parser.headers, parser.aligned_sequences, parser.chain_slices,
-                   source=parser.source)
+        records = []
+        header = None
+        sequence_parts = []
+        chain_lengths = None
+        with open(path) as alignment_file:
+            for line in alignment_file:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    lengths, counts = line[1:].split()
+                    chain_lengths = [int(length) for length in lengths.split(",")]
+                    if source == "independent" and counts != "1":
+                        source = "unverified"
+                elif line.startswith(">"):
+                    if header is not None:
+                        records.append((header, "".join(sequence_parts)))
+                    header = line[1:]
+                    sequence_parts = []
+                else:
+                    sequence_parts.append(_remove_a3m_insertions(line))
+        records.append((header or "", "".join(sequence_parts)))
 
-    def _unpaired_chain_rows(self, chain_index: int, start: int, end: int) -> list[int]:
+        if chain_lengths is None:
+            if source not in ("independent", "unpaired"):
+                raise ValueError("A3M chain boundaries require ColabFold chain-length metadata")
+            chain_lengths = [len(records[0][1])]
+        chain_slices = []
+        start = 0
+        for length in chain_lengths:
+            end = start + length
+            chain_slices.append((start, end))
+            start = end
+        return cls(records, chain_slices, source=source)
+
+    def _unpaired_chain_rows(self, chain_index: int, start: int, end: int) -> list[tuple[str, str]]:
         """Find independent homologs and exactly one reference row for a chain.
 
         Args:
@@ -234,28 +177,28 @@ class MSAEncoder:
             end: First column after the selected chain.
 
         Returns:
-            Row indices in search order, with the chain query first. An empty
+            Records in search order, with the chain query first. An empty
             list indicates missing independent rows or a conflicting query.
         """
         rows = [
-            i for i, seq in enumerate(self.aligned_sequences)
+            (header, seq) for i, (header, seq) in enumerate(self.records)
             if i > 0 and seq[start:end].strip("-")
             and not seq[:start].strip("-") and not seq[end:].strip("-")
         ]
         if not rows:
             return []
-        chain_ids = self.headers[0].split()
+        query_header, query_sequence = self.records[0]
+        chain_ids = query_header.split()
         if len(chain_ids) == len(self.chain_slices):
-            for i in rows:
-                if self.headers[i] == chain_ids[chain_index]:
-                    if self.aligned_sequences[i][start:end] != self.aligned_sequences[0][start:end]:
+            for i, (header, sequence) in enumerate(rows):
+                if header == chain_ids[chain_index]:
+                    if sequence[start:end] != query_sequence[start:end]:
                         return []
                     # The ColabFold per-chain query replaces its concatenated copy.
                     # A homolog with the same sequence and another ID stays in the MSA.
-                    rows.remove(i)
-                    rows.insert(0, i)
+                    rows.insert(0, rows.pop(i))
                     return rows
-        return [0, *rows]
+        return [self.records[0], *rows]
 
     def select_chain(self, chain_index: int) -> None:
         """Keep one chain while preserving its original identity and search.
@@ -271,31 +214,12 @@ class MSAEncoder:
             IndexError: If chain_index is outside the available chain slices.
         """
         start, end = self.chain_slices[chain_index]
+        rows = self.records
         if self.source == "unpaired" and len(self.chain_slices) > 1:
             rows = self._unpaired_chain_rows(chain_index, start, end)
-            self.headers = [self.headers[i] for i in rows]
-            self.aligned_sequences = [self.aligned_sequences[i] for i in rows]
         self.source_chain_index += range(len(self.chain_slices))[chain_index]
-        self.aligned_sequences = [
-            sequence[start:end] for sequence in self.aligned_sequences
-        ]
+        self.records = [(header, sequence[start:end]) for header, sequence in rows]
         self.chain_slices = [(0, end - start)]
-
-    def deduplicate_msa(self) -> None:
-        """Keeps the first occurrence and header of each distinct sequence."""
-        seen = set()
-        unique_headers = []
-        unique_sequences = []
-
-        for header, sequence in zip(self.headers, self.aligned_sequences):
-            if sequence in seen:
-                continue
-            seen.add(sequence)
-            unique_headers.append(header)
-            unique_sequences.append(sequence)
-
-        self.headers = unique_headers
-        self.aligned_sequences = unique_sequences
 
     def filter_msa_by_coverage(self, min_coverage: float = 0.5) -> None:
         """Keeps sequences meeting the residue coverage threshold in each chain.
@@ -307,22 +231,19 @@ class MSAEncoder:
         Args:
             min_coverage: Minimum fraction of standard amino acids per chain.
         """
-        kept_headers = []
-        kept_sequences = []
-        for index, (header, sequence) in enumerate(zip(self.headers, self.aligned_sequences)):
+        kept_records = []
+        for index, (header, sequence) in enumerate(self.records):
             coverages = (
                 sum(aa in _AMINO_ACIDS for aa in sequence[start:end]) / (end - start)
                 if end > start else np.nan
                 for start, end in self.chain_slices
             )
             if all(coverage >= min_coverage for coverage in coverages):
-                kept_headers.append(header)
-                kept_sequences.append(sequence)
+                kept_records.append((header, sequence))
             elif index == 0:
                 break
 
-        self.headers = kept_headers
-        self.aligned_sequences = kept_sequences
+        self.records = kept_records
 
     def encode_msa(self, *, reference_positions: np.ndarray | None = None) -> EncodedMSA:
         """Returns a new encoding of the current, preprocessed alignment.
@@ -339,7 +260,7 @@ class MSAEncoder:
         Raises:
             ValueError: If the aligned sequences have different lengths.
         """
-        rows = [[_RESIDUE_CODES.get(aa, 21) for aa in seq] for seq in self.aligned_sequences]
+        rows = [[_RESIDUE_CODES.get(aa, 21) for aa in seq] for _, seq in self.records]
         width = sum(end - start for start, end in self.chain_slices)
         return EncodedMSA(
             encoded_msa=np.array(rows, dtype=np.uint8).reshape(len(rows), width),
@@ -347,7 +268,7 @@ class MSAEncoder:
             reference_positions=reference_positions,
             source=self.source,
             source_chain_index=self.source_chain_index,
-            aligned_query=self.aligned_sequences[0] if self.aligned_sequences else None,
+            aligned_query=self.records[0][1] if self.records else None,
         )
 
 
@@ -372,26 +293,6 @@ class PairedConstruct:
     b_end: int
     a_positions: Sequence[int] | None = None
     b_positions: Sequence[int] | None = None
-
-    @classmethod
-    def from_case(cls, case: str, reference_fasta: str | Path) -> "PairedConstruct | None":
-        """Load the registered partner range and the two case reference sequences.
-
-        Args:
-            case: Study complex, either 7MYN or MEK1_BRAF.
-            reference_fasta: Case FASTA with target A followed by partner B.
-
-        Returns:
-            The E04 construct defined for this complex in the research plan,
-            or None if the case or its two reference sequences are unavailable.
-        """
-        try:
-            start, end = {"7MYN": (323, 598), "MEK1_BRAF": (432, 726)}[case]
-            with open(reference_fasta, encoding="utf-8") as handle:
-                reference_a, reference_b = (str(record.seq) for record in SeqIO.parse(handle, "fasta"))
-        except (KeyError, OSError, ValueError):
-            return None
-        return cls(reference_a, reference_b, start, end)
 
     def prepare(self, msa: EncodedMSA) -> EncodedMSA | None:
         """Check both queries and crop B before row selection, weighting and fitting.
@@ -492,6 +393,7 @@ class EvolEncoder:
         paired_construct: PairedConstruct | None = None,
         verified_pairs: np.ndarray | None = None,
         dca_settings: dca.DCASettings = dca.DCASettings(),
+        alpha: float = 1.0,
     ) -> None:
         """Loads mutation records and stores their alignment context.
 
@@ -508,6 +410,7 @@ class EvolEncoder:
             verified_pairs: Boolean mask in paired_msa row order, including the
                 query. True identifies a row verified upstream for both chains.
             dca_settings: Fit and quality settings for the two independent models.
+            alpha: Total amino acid pseudocount for the E02 substitution score.
 
         Raises:
             ValueError: If both msa and paired_msa supply a paired alignment.
@@ -523,8 +426,58 @@ class EvolEncoder:
         self.paired_construct = paired_construct
         self.verified_pairs = verified_pairs
         self.dca_settings = dca_settings
+        self.alpha = alpha
         self.intra_dca: dca.DCAResult | None = None
         self.cross_dca: dca.DCAResult | None = None
+
+    @classmethod
+    def from_a3m(
+        cls,
+        path: str | Path,
+        target_a3m: str | Path,
+        paired_a3m: str | Path | None = None,
+        *,
+        target_source: Literal["independent", "unpaired"] = "unpaired",
+        msa_min_coverage: float = 0.5,
+        reference_positions: Sequence[int] | None = None,
+        paired_construct: PairedConstruct | None = None,
+        verified_pairs: Sequence[bool] | None = None,
+        dca_settings: dca.DCASettings = dca.DCASettings(),
+        alpha: float = 1.0,
+    ) -> "EvolEncoder":
+        """Prepare the independent and paired alignments for feature calculation.
+
+        Args:
+            path: Two-column mutation file in reference coordinates.
+            target_a3m: Target-chain search or ColabFold unpaired alignment.
+            paired_a3m: Optional ColabFold paired alignment of target and partner.
+            target_source: Search provenance for the target alignment.
+            msa_min_coverage: Minimum standard-residue fraction for target rows.
+            reference_positions: Optional full-reference position for each target
+                column, using zero for query gaps.
+            paired_construct: Expected query sequences and partner interval.
+            verified_pairs: Upstream verification mask in original paired A3M
+                row order, including the query.
+            dca_settings: Sequence weighting, fit, and quality parameters.
+            alpha: Total pseudocount for substitution scores.
+
+        Returns:
+            An encoder ready for encode() with both alignments in input order.
+        """
+        target = MSAEncoder.from_a3m(target_a3m, source=target_source)
+        if target_source == "unpaired" and len(target.chain_slices) > 1:
+            target.select_chain(0)
+        target.filter_msa_by_coverage(msa_min_coverage)
+        positions = None if reference_positions is None else np.asarray(reference_positions)
+        paired = None
+        if paired_a3m is not None:
+            paired = MSAEncoder.from_a3m(paired_a3m, source="paired").encode_msa()
+        return cls(
+            str(path), target.encode_msa(reference_positions=positions), paired is not None,
+            paired_msa=paired, paired_construct=paired_construct,
+            verified_pairs=None if verified_pairs is None else np.asarray(verified_pairs),
+            dca_settings=dca_settings, alpha=alpha,
+        )
 
     def read_mutations(self, path: str) -> None:
         """Replaces mutation records with entries read from a text file.
@@ -562,7 +515,7 @@ class EvolEncoder:
                 # their original weighting if DCA collapsed duplicate rows.
                 weights = self.intra_dca.weights
                 if len(weights) != len(a):
-                    weights = None
+                    weights = entropy.calculate_sequence_weights(a, self.dca_settings.identity_threshold)
                 site_entropies, counts = entropy.calculate_site_entropy(a, weights=weights)
 
         cross_scores = {}
@@ -591,7 +544,7 @@ class EvolEncoder:
             else:
                 record["E01"] = float(site_entropies[col])
                 record["E02"] = log_likelihood_ratio.calculate_substitution_score(
-                    counts, col + 1, record["wt"], record["mut"],
+                    counts, col + 1, record["wt"], record["mut"], alpha=self.alpha,
                 )
                 record["E03"] = self.intra_dca.scores[col]
             record["E04"] = cross_scores.get(site, np.nan)

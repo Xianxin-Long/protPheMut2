@@ -20,7 +20,9 @@ _FEATURES = ("D01", "D02", "D03", "D04")
 _ZERO_TOLERANCE = 1e-6  # Absolute eigenvalue threshold used by ProDy 2.6.1.
 
 
-def _set_nonzero_modes(model, matrix: np.ndarray, expected_zeros: int) -> bool:
+def _set_nonzero_modes(
+    model, matrix: np.ndarray, expected_zeros: int, zero_mode_tolerance: float = _ZERO_TOLERANCE,
+) -> bool:
     """Diagonalize the elastic network matrix and assign all nonzero modes to ProDy.
 
     Args:
@@ -28,28 +30,37 @@ def _set_nonzero_modes(model, matrix: np.ndarray, expected_zeros: int) -> bool:
         matrix: Copy of the model's real symmetric matrix.
         expected_zeros: Expected number of zero modes (one translational mode
             for GNM or six rigid-body modes for ANM).
+        zero_mode_tolerance: Eigenvalues below this threshold count as zero.
 
     Returns:
         True if the zero-mode count matches and at least one nonzero mode exists.
     """
     eigenvalues, eigenvectors = eigh(matrix, driver="evd", overwrite_a=True)
-    first = np.searchsorted(eigenvalues, _ZERO_TOLERANCE)
+    first = np.searchsorted(eigenvalues, zero_mode_tolerance)
     if first != expected_zeros or first == len(eigenvalues):
         return False
     model.setEigens(eigenvectors[:, first:], eigenvalues[first:])
     return True
 
 
-def _node_features(coords: np.ndarray) -> np.ndarray:
+def _node_features(
+    coords: np.ndarray, *, gnm_cutoff: float = 7.0, gnm_gamma: float = 1.0,
+    anm_cutoff: float = 15.0, anm_gamma: float = 1.0, zero_mode_tolerance: float = _ZERO_TOLERANCE,
+) -> np.ndarray:
     """Compute GNM and ANM features from all nonzero modes on the same wild-type Calpha nodes.
 
     Args:
         coords: Calpha coordinates in angstroms, in target-chain residue order.
+        gnm_cutoff: GNM contact distance cutoff in angstroms.
+        gnm_gamma: GNM spring constant.
+        anm_cutoff: ANM contact distance cutoff in angstroms.
+        anm_gamma: ANM spring constant.
+        zero_mode_tolerance: Eigenvalue threshold for both models.
 
     Returns:
-        Matrix with one row per node and columns D01-D04. At the ProDy 2.6.1
-        threshold of 1e-6, GNM must have one zero mode and ANM must have six.
-        Features from a failed model are NaN.
+        Matrix with one row per node and columns D01-D04. GNM must have
+        one zero mode and ANM must have six. Features from a failed model
+        are NaN.
     """
     n = len(coords)
     values = np.full((n, len(_FEATURES)), np.nan)
@@ -60,8 +71,8 @@ def _node_features(coords: np.ndarray) -> np.ndarray:
     atoms.setCoords(coords)
     try:
         gnm = prody.GNM()
-        gnm.buildKirchhoff(atoms, cutoff=7.0, gamma=1.0, kdtree=False)
-        if _set_nonzero_modes(gnm, gnm.getKirchhoff(), expected_zeros=1):
+        gnm.buildKirchhoff(atoms, cutoff=gnm_cutoff, gamma=gnm_gamma, kdtree=False)
+        if _set_nonzero_modes(gnm, gnm.getKirchhoff(), 1, zero_mode_tolerance):
             msf = prody.calcSqFlucts(gnm)
             if np.isfinite(msf).all() and (msf > 0).all():
                 values[:, 0] = msf / msf.mean()
@@ -74,8 +85,8 @@ def _node_features(coords: np.ndarray) -> np.ndarray:
     try:
         anm = prody.ANM()
         with np.errstate(divide="raise", invalid="raise"):
-            anm.buildHessian(atoms, cutoff=15.0, gamma=1.0, kdtree=False)
-        if _set_nonzero_modes(anm, anm.getHessian(), expected_zeros=6):
+            anm.buildHessian(atoms, cutoff=anm_cutoff, gamma=anm_gamma, kdtree=False)
+        if _set_nonzero_modes(anm, anm.getHessian(), 6, zero_mode_tolerance):
             prs, effectiveness, sensitivity = prody.calcPerturbResponse(anm, turbo=True)
             if (prs.diagonal() == 1).all():
                 # ProDy excludes self-response from the column means
@@ -104,6 +115,11 @@ class DynamicsEncoder:
         *,
         chain_a: str = "A",
         reference_fasta: str | Path | None = None,
+        gnm_cutoff: float = 7.0,
+        gnm_gamma: float = 1.0,
+        anm_cutoff: float = 15.0,
+        anm_gamma: float = 1.0,
+        zero_mode_tolerance: float = _ZERO_TOLERANCE,
     ) -> None:
         """Load mutations and specify how reference positions map to the wild-type chain.
 
@@ -115,11 +131,20 @@ class DynamicsEncoder:
             chain_a: Author chain ID of the target chain carrying the mutations.
             reference_fasta: Optional FASTA whose first sequence is used to
                 check the wild-type residue at each requested position.
+            gnm_cutoff: GNM contact distance cutoff in angstroms.
+            gnm_gamma: GNM spring constant.
+            anm_cutoff: ANM contact distance cutoff in angstroms.
+            anm_gamma: ANM spring constant.
+            zero_mode_tolerance: Eigenvalue threshold for both models.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
         self.chain_a = chain_a
         self.reference = read_optional_reference(reference_fasta)
+        self.model_options = dict(
+            gnm_cutoff=gnm_cutoff, gnm_gamma=gnm_gamma, anm_cutoff=anm_cutoff,
+            anm_gamma=anm_gamma, zero_mode_tolerance=zero_mode_tolerance,
+        )
         self.read_mutations(path)
 
     def read_mutations(self, path: str | Path) -> None:
@@ -155,7 +180,7 @@ class DynamicsEncoder:
                 positions[pos, wt] = node_indices[residue.id]
         if not positions:
             return {}
-        values = _node_features(np.array([residue["CA"].coord for residue in nodes]))
+        values = _node_features(np.array([residue["CA"].coord for residue in nodes]), **self.model_options)
         return {site: dict(zip(_FEATURES, values[i])) for site, i in positions.items()}
 
     def encode(self) -> None:

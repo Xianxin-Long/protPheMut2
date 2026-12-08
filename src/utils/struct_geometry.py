@@ -8,10 +8,6 @@ from Bio.PDB.Residue import Residue
 from scipy.spatial import cKDTree
 
 
-# Allow for float64 distance arithmetic at the inclusive 5 Å boundary.
-_CONTACT_RADIUS = 5.0 + 1e-12
-
-
 def _coordinates(residue: Residue) -> np.ndarray:
     """Collect a residue's heavy-atom coordinates in atom iteration order.
 
@@ -42,18 +38,21 @@ def _atom_index(residues: Iterable[tuple[int, Residue]]) -> tuple[cKDTree, list[
     return cKDTree(np.concatenate(coords)), owners
 
 
-def _contact_residues(coords: np.ndarray, tree: cKDTree, owners: list[int]) -> set[int]:
-    """Find residues with at least one heavy atom within 5 Å of a query atom.
+def _contact_residues(coords: np.ndarray, tree: cKDTree, owners: list[int],
+                      radius: float = 5.0) -> set[int]:
+    """Find residues with a heavy atom within the contact radius of a query atom.
 
     Args:
         coords: Query coordinates with one heavy atom per row.
         tree: Spatial index of candidate contact atoms.
         owners: Residue identifiers in the same order as atoms in the index.
+        radius: Inclusive heavy-atom distance threshold in angstroms.
 
     Returns:
         The set of residue identifiers meeting the inclusive distance threshold.
     """
-    neighbors = tree.query_ball_point(coords, _CONTACT_RADIUS)
+    # Allow for floating-point rounding at the inclusive boundary.
+    neighbors = tree.query_ball_point(coords, radius + 1e-12)
     return {owners[atom] for atoms in neighbors for atom in atoms}
 
 
@@ -61,6 +60,9 @@ def contact_features(
     target_residues: dict[int, Residue],
     partner: Chain,
     positions: Set[int],
+    *,
+    contact_radius: float = 5.0,
+    excluded_sequence_neighbors: int = 2,
 ) -> dict[int, tuple[int, float, int | float]]:
     """Calculate intrachain and partner-chain contact features at mapped sites.
 
@@ -70,12 +72,14 @@ def contact_features(
             only the selected heavy atoms.
         partner: Partner chain containing selected heavy atoms. It may be empty.
         positions: Mapped reference positions to score.
+        contact_radius: Maximum heavy-atom contact distance in angstroms.
+        excluded_sequence_neighbors: Maximum sequence distance to omit when
+            counting contacts on the target chain.
 
     Returns:
         A dictionary keyed by reference position. Each value contains the
-        number of same-chain residues within 5 Å and more than two positions
-        away in sequence (S03), the minimum heavy-atom distance to the partner
-        in Å (S05), and the number of partner residues within 5 Å (S06).
+        number of nonlocal same-chain contacts (S03), the minimum heavy-atom
+        distance to the partner in Å (S05), and the partner contact count (S06).
         An empty partner chain yields NaN for S05 and S06.
     """
     if not positions:
@@ -88,12 +92,12 @@ def contact_features(
     features = {}
     for site in positions:
         coords = _coordinates(target_residues[site])
-        contacts = _contact_residues(coords, target_tree, target_sites)
-        nonlocal_count = sum(abs(other - site) > 2 for other in contacts)
+        contacts = _contact_residues(coords, target_tree, target_sites, contact_radius)
+        nonlocal_count = sum(abs(other - site) > excluded_sequence_neighbors for other in contacts)
         if partner:
             distances, _ = partner_tree.query(coords)
             min_distance = float(distances.min())
-            partner_count = len(_contact_residues(coords, partner_tree, partner_sites))
+            partner_count = len(_contact_residues(coords, partner_tree, partner_sites, contact_radius))
             features[site] = nonlocal_count, min_distance, partner_count
         else:
             features[site] = nonlocal_count, np.nan, np.nan

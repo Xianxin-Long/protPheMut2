@@ -1,0 +1,69 @@
+{
+  "chains": {
+    "chain_a": "A",
+    "chain_b": "B",
+    "interface_reliable": true
+  },
+  "evolution": {
+    "target_source": "unpaired",
+    "reference_positions": null,
+    "paired_construct": null,
+    "verified_pairs": null,
+    "msa_min_coverage": 0.5,
+    "dca": {
+      "lambda_h": 0.01,
+      "lambda_j": 16.0,
+      "max_iterations": 0,
+      "num_threads": 1,
+      "plmc_path": null,
+      "min_neff_per_column": null,
+      "min_half_overlap": null,
+      "split_seed": 0
+    }
+  },
+  "source_defaults": {
+    "evolution": {
+      "identity_threshold": 0.8,
+      "alpha": 1.0,
+      "mutual_information": {
+        "min_column_coverage": 0.8,
+        "min_distinct_amino_acids": 2,
+        "min_pair_depth": 100.0,
+        "top_k": 3
+      },
+      "dca": {
+        "min_column_coverage": 0.8,
+        "min_distinct_amino_acids": 2,
+        "top_k": 3
+      }
+    },
+    "structure": {
+      "contact_radius": 5.0,
+      "excluded_sequence_neighbors": 2,
+      "sasa_probe_radius": 1.4,
+      "sasa_resolution": 20,
+      "peptide_break_distance": 1.8
+    },
+    "dynamics": {
+      "gnm_cutoff": 7.0,
+      "gnm_gamma": 1.0,
+      "anm_cutoff": 15.0,
+      "anm_gamma": 1.0,
+      "zero_mode_tolerance": 1e-06
+    },
+    "network": {
+      "mkdssp": null,
+      "residue_dis": 7.0,
+      "energy_threshold": 0.0,
+      "eigenvector_max_iter": 10000,
+      "eigenvector_tol": 1e-13
+    },
+    "foldx": {
+      "foldx_executable": null,
+      "number_of_runs": 5,
+      "temperature_kelvin": 298,
+      "pH": 7,
+      "ion_strength": 0.05
+    }
+  }
+}

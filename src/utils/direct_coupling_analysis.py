@@ -32,10 +32,14 @@ class DCASettings:
             if present, then look for plmc on PATH.
         min_neff_per_column: Minimum effective sequence count per retained column.
             None disables the depth check.
-        min_half_overlap: Minimum fraction of shared top-three partners in two
+        min_half_overlap: Minimum fraction of shared top-ranked partners in two
             disjoint half-samples. A missing score in either half fails the check
             for that site. None disables the check.
         split_seed: Random seed used to split the alignment into halves.
+        identity_threshold: Minimum pairwise identity used for sequence weighting.
+        min_column_coverage: Minimum weighted fraction of standard residues in a column.
+        min_distinct_amino_acids: Minimum number of observed amino acids in a column.
+        top_k: Number of highest-scoring partners averaged for each target site.
     """
 
     lambda_h: float = 0.01
@@ -46,11 +50,15 @@ class DCASettings:
     min_neff_per_column: float | None = None
     min_half_overlap: float | None = None
     split_seed: int = 0
+    identity_threshold: float = 0.8
+    min_column_coverage: float = 0.8
+    min_distinct_amino_acids: int = 2
+    top_k: int = 3
 
 
 @dataclass(frozen=True)
 class DCAPartner:
-    """Coordinates and scores for one of a site's three strongest partners.
+    """Coordinates and scores for one of a site's strongest partners.
 
     Partners belong to chain A for an intra-chain fit and chain B for a
     cross-chain fit.
@@ -80,10 +88,10 @@ class DCAResult:
             Cropped or discontinuous constructs require a full-reference map.
         chain_length_a: Number of chain A columns before filtering.
         n_input: Number of sequences before row filtering and deduplication.
-        scores: Mean of the three strongest APC-corrected partner scores at
+        scores: Mean of the top-k APC-corrected partner scores at
             each original zero-based A column. Unavailable scores and scores
             that fail quality checks are NaN.
-        partners: Three partners per site with a score from the full fit,
+        partners: Selected partners per site with a score from the full fit,
             in descending order of corrected score.
         row_indices: Original row indices of the deduplicated sequences fitted.
         weights: Sequence weights in row_indices order.
@@ -91,7 +99,7 @@ class DCAResult:
         coverage: Weighted fraction of standard amino acids at each original
             alignment column.
         iterations: Last reported iteration of a successful fit, if available.
-        half_overlap: Fraction of top-three partners shared by the two half-sample
+        half_overlap: Fraction of top-ranked partners shared by the two half-sample
             fits at each assessed site. An unavailable comparison gives NaN.
     """
 
@@ -270,8 +278,9 @@ def _reference_map(query, length_a, reference_positions):
 
 def _select_dca_columns(
     rows: np.ndarray, query: np.ndarray, weights: np.ndarray,
+    settings: DCASettings,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Select variable columns with a standard query residue and 80% coverage.
+    """Select columns with a standard query residue and enough coverage and diversity.
 
     Args:
         rows: Encoded alignment rows included in the fit. Standard amino acids
@@ -279,19 +288,19 @@ def _select_dca_columns(
         query: Reference row from the complete alignment.
         weights: Sequence weights aligned with rows. Only positive weights
             contribute to the count of distinct residues.
+        settings: Minimum coverage and residue diversity required for each column.
 
     Returns:
         Original zero-based indices of retained columns and the weighted
-        coverage of every input column. Columns at the threshold are retained
-        if the query is standard and two or more amino acids are observed.
+        coverage of every input column.
     """
     valid = rows < 20
     coverage = np.average(valid, axis=0, weights=weights)
-    eligible = (query < 20) & (coverage >= 0.8)
+    eligible = (query < 20) & (coverage >= settings.min_column_coverage)
     positive = weights > 0
     for col in np.flatnonzero(eligible):
         residues = rows[positive & valid[:, col], col]
-        eligible[col] = np.unique(residues).size >= 2
+        eligible[col] = np.unique(residues).size >= settings.min_distinct_amino_acids
     return np.flatnonzero(eligible), coverage
 
 
@@ -316,8 +325,8 @@ def _apply_dca_apc(raw: np.ndarray) -> np.ndarray | None:
     return corrected
 
 
-def _record_top3(raw, corrected, a_sites, candidates, offset, result):
-    """Store the top three partners by signed APC score and their mean per site.
+def _record_top_partners(raw, corrected, a_sites, candidates, offset, result):
+    """Store the top partners by signed APC score and their mean per site.
 
     Args:
         raw: Matrix of Frobenius norms between retained columns.
@@ -332,7 +341,7 @@ def _record_top3(raw, corrected, a_sites, candidates, offset, result):
     columns = result.columns
     for i in a_sites:
         partners = candidates[candidates != i]
-        order = np.argsort(-corrected[i, partners], kind="stable")[:3]
+        order = np.argsort(-corrected[i, partners], kind="stable")[:result.settings.top_k]
         chosen = partners[order]
         site = int(columns[i])
         result.partners[site] = tuple(
@@ -358,15 +367,16 @@ def _score_model(msa, row_indices, result):
     settings = result.settings
     result.row_indices = row_indices
     rows = msa[row_indices]
-    result.weights = calculate_sequence_weights(rows)
-    result.columns, result.coverage = _select_dca_columns(rows, msa[0], result.weights)
+    result.weights = calculate_sequence_weights(rows, settings.identity_threshold)
+    result.columns, result.coverage = _select_dca_columns(rows, msa[0], result.weights, settings)
 
     columns = result.columns
     length_a = result.chain_length_a
     a_sites = np.flatnonzero(columns < length_a)
     cross_chain = result.scope == "A|B"
     partners = np.flatnonzero(columns >= length_a) if cross_chain else a_sites
-    if not a_sites.size or len(partners) < (3 if cross_chain else 4):
+    required_sites = settings.top_k if cross_chain else settings.top_k + 1
+    if not a_sites.size or len(partners) < required_sites:
         return
     min_depth = settings.min_neff_per_column
     if min_depth is not None and result.neff_per_column < min_depth:
@@ -382,7 +392,7 @@ def _score_model(msa, row_indices, result):
     raw, result.iterations = fit
     corrected = _apply_dca_apc(raw)
     if corrected is not None:
-        _record_top3(raw, corrected, a_sites, partners, length_a if cross_chain else 0, result)
+        _record_top_partners(raw, corrected, a_sites, partners, length_a if cross_chain else 0, result)
 
 
 def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference_positions, settings):
@@ -450,7 +460,7 @@ def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference
             overlap = np.nan
             if all(site in half for half in halves):
                 left, right = ({p.column for p in half[site]} for half in halves)
-                overlap = len(left & right) / 3
+                overlap = len(left & right) / settings.top_k
             result.half_overlap[site] = overlap
             if overlap >= settings.min_half_overlap:
                 continue

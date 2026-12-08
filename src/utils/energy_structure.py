@@ -13,7 +13,7 @@ from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from Bio.PDB.Model import Model
 from Bio.PDB.PDBExceptions import PDBConstructionException
 
-from src.utils.struct_chains import _protein_chain, read_author_mapping
+from src.utils.struct_chains import _protein_chain, sequence_residue_ids
 
 
 _TOOL_CHAINS = ascii_uppercase + ascii_lowercase + digits
@@ -74,7 +74,7 @@ def _source_notes(path, is_cif):
     return notes, ends
 
 
-def _tool_numbers(residues, author_chain, ends):
+def _tool_numbers(residues, author_chain, ends, peptide_break_distance=1.8):
     """Assign distinct numbers to inserted residues and leave gaps at peptide breaks.
 
     Args:
@@ -82,6 +82,8 @@ def _tool_numbers(residues, author_chain, ends):
         author_chain: Author chain ID of the residues.
         ends: Set of (author chain, residue number, insertion code) tuples
             marking explicit chain ends in the source.
+        peptide_break_distance: C–N distance in angstroms at or above which
+            a peptide bond is treated as broken.
 
     Returns:
         A list of tool numbers in input order and a list of numbering gaps.
@@ -92,7 +94,7 @@ def _tool_numbers(residues, author_chain, ends):
         before = [prev.id[1], prev.id[2].strip()]
         after = [curr.id[1], curr.id[2].strip()]
         broken = ((author_chain, *before) in ends or "C" not in prev or "N" not in curr
-                  or prev["C"] - curr["N"] >= 1.8)
+                  or prev["C"] - curr["N"] >= peptide_break_distance)
         step = max(after[0] - before[0], 2 if broken else 1)
         steps.append(step)
         if step > 1:
@@ -104,23 +106,24 @@ def _tool_numbers(residues, author_chain, ends):
 
 
 def prepare_structure(
-    pdb_path: Path | None, mapping_path: Path | None, group_a: tuple[str, ...],
-    group_b: tuple[str, ...], folder: Path,
+    pdb_path: Path | None, group_a: tuple[str, ...],
+    group_b: tuple[str, ...], folder: Path, *, peptide_break_distance: float = 1.8,
 ):
     """Write the residue map and unrepaired PDB inputs from the first assembly model.
 
-    If a reference site maps successfully, write the first chain of group A.
+    Positions count from one in the target chain's derived FASTA sequence.
+    If a sequence site maps successfully, write the first chain of group A.
     Also write the complex when group B is specified and both groups are
     complete. The mapping CSV retains unmatched reference sites.
 
     Args:
         pdb_path: Path to the PDB or mmCIF assembly, or None.
-        mapping_path: Optional CSV mapping reference positions to author residue
-            numbers and insertion codes.
         group_a: Author chain IDs in group A. The first chain carries the
             reference sequence mapping.
         group_b: Author chain IDs in group B, or an empty tuple for no partner.
         folder: Directory for the mapping CSV and each branch's input.pdb.
+        peptide_break_distance: C–N distance threshold for a peptide break
+            when assigning tool residue numbers, in angstroms.
 
     Returns:
         A mapping from reference positions to residue records, a pair of tool
@@ -134,6 +137,7 @@ def prepare_structure(
     try:
         model = next(parser.get_structure("wt", pdb_path).get_models())
         notes, ends = _source_notes(pdb_path, is_cif)
+        residue_ids = sequence_residue_ids(pdb_path, group_a[0]) if group_a and group_a[0] in model else ()
     except (OSError, ValueError, KeyError, StopIteration, PDBConstructionException):
         return {}, ("", ""), {"source_structure": str(pdb_path)}
 
@@ -158,7 +162,7 @@ def prepare_structure(
         if not chain:
             continue
         residues = list(chain)
-        numbers, breaks = _tool_numbers(residues, source, ends)
+        numbers, breaks = _tool_numbers(residues, source, ends, peptide_break_distance)
         context["backbone_breaks"][source] = breaks
         context["chain_coverage"][source] = len(chain)
         selected[source] = Chain(tool_id)
@@ -176,10 +180,10 @@ def prepare_structure(
             selected[source].add(residue)
 
     sites = {}
-    if mapping_path is not None and mapping_path.is_file():
+    if residue_ids:
         target = {(r["author_number"], r["insertion_code"]): r for r in rows
                   if r["author_chain"] == group_a[0]}
-        for pos, residue in read_author_mapping(mapping_path).items():
+        for pos, residue in enumerate(residue_ids, start=1):
             row = target.get(residue)
             if row is None:
                 number, insertion = residue or (None, "")

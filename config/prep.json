@@ -1,0 +1,33 @@
+{
+  "residue_mapping": {
+    "match_score": 2.0,
+    "mismatch_score": -3.0,
+    "open_gap_score": -5.0,
+    "extend_gap_score": -0.5,
+    "end_deletion_score": 0.0
+  },
+  "colabfold": {
+    "num_models": 5,
+    "model_order": [1, 2, 3, 4, 5],
+    "num_recycles": 3,
+    "recycle_early_stop_tolerance": null,
+    "num_ensemble": 1,
+    "random_seed": 0,
+    "num_seeds": 1,
+    "stop_at_score": 100.0,
+    "max_seq": null,
+    "max_extra_seq": null,
+    "num_relax": 0,
+    "relax_max_iterations": 200,
+    "relax_tolerance": 2.39,
+    "relax_stiffness": 10.0,
+    "relax_max_outer_iterations": 3,
+    "max_template_hits": 20,
+    "recompile_padding": 10,
+    "dpi": 200
+  },
+  "colabfold_http": {
+    "connect_timeout_seconds": 30,
+    "read_timeout_seconds": 60
+  }
+}

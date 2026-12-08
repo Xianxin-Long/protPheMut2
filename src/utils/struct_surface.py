@@ -65,13 +65,17 @@ def write_cif_inputs(
     return ids
 
 
-def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
-    """Calculate total solvent-accessible area per residue with fixed FreeSASA settings.
+def residue_asa(
+    cif_path: Path, chain_id: str, *, sasa_probe_radius: float = 1.4, sasa_resolution: int = 20,
+) -> dict[tuple[int, str], float]:
+    """Calculate total solvent-accessible area per residue with FreeSASA.
 
     Args:
         cif_path: Input mmCIF with temporary residue numbering and all chains
             to include in the surface calculation.
         chain_id: Chain whose areas should be returned.
+        sasa_probe_radius: Solvent probe radius in angstroms.
+        sasa_resolution: Number of slices per atom in the Lee-Richards algorithm.
 
     Returns:
         Absolute areas keyed by temporary (residue number, empty insertion code)
@@ -86,7 +90,7 @@ def residue_asa(cif_path: Path, chain_id: str) -> dict[tuple[int, str], float]:
     bundled = _TOOLS / "freesasa" / "bin" / "freesasa.exe"
     executable = bundled if os.name == "nt" and bundled.is_file() else "freesasa"
     output = subprocess.run(
-        [executable, "--lee-richards", "--probe-radius=1.4", "--resolution=20",
+        [executable, "--lee-richards", f"--probe-radius={sasa_probe_radius}", f"--resolution={sasa_resolution}",
          "--radii=protor", "--format=rsa", "--cif", cif_path],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
     ).stdout

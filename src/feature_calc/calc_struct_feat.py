@@ -1,4 +1,4 @@
-"""Encode S01–S06 on the observed coordinates of one WT structure."""
+"""Encode S01-S06 on the observed coordinates of one WT structure."""
 
 from pathlib import Path
 import subprocess
@@ -19,26 +19,27 @@ _FEATURES = ("S01", "S02", "S03", "S04", "S05", "S06")
 _MAX_ASA = residue_sasa_scales["Wilke"]
 
 
-def _run_surface(tool, path):
+def _run_surface(tool, path, **options):
     """Run a surface-area or secondary-structure tool and extract chain A results.
 
     Args:
         tool: Function that takes a structure path and a chain ID and returns
             residue-level values.
         path: Temporary mmCIF file for the isolated chain or the complex.
+        **options: Keyword arguments for the selected calculation.
 
     Returns:
         Values keyed by temporary residue ID, or an empty dictionary if file
         access, tool execution, or parsing fails.
     """
     try:
-        return tool(path, "A")
+        return tool(path, "A", **options)
     except (OSError, subprocess.SubprocessError, ValueError):
         return {}
 
 
 class StructEncoder:
-    """Add S01–S06 in mutation-file order using the first PDB/mmCIF model.
+    """Add S01-S06 in mutation-file order using the first PDB/mmCIF model.
 
     Supply author chain IDs and the one-based reference-to-author mapping.
     reference_fasta optionally checks WT against the first sequence. Partner
@@ -55,13 +56,17 @@ class StructEncoder:
         chain_b: str | None = None,
         reference_fasta: str | Path | None = None,
         interface_reliable: bool = True,
+        contact_radius: float = 5.0,
+        excluded_sequence_neighbors: int = 2,
+        sasa_probe_radius: float = 1.4,
+        sasa_resolution: int = 20,
     ) -> None:
         """Load mutations and configure the structure, residue map, and site filters.
 
         Args:
             path: Mutation file with an identifier and a substitution such as
                 A42V on each line.
-            pdb_path: Wild-type PDB or mmCIF file. S01–S06 are NaN if the
+            pdb_path: Wild-type PDB or mmCIF file. S01-S06 are NaN if the
                 structure is unavailable.
             mapping_path: CSV mapping reference positions to author residue
                 numbers and insertion codes.
@@ -69,7 +74,12 @@ class StructEncoder:
             chain_b: Author chain ID of the interaction partner. Omit for a monomer.
             reference_fasta: Optional FASTA whose first sequence is used to
                 check the wild-type residue at each site.
-            interface_reliable: Whether to use the partner chain for S04–S06.
+            interface_reliable: Whether to use the partner chain for S04-S06.
+            contact_radius: Maximum heavy-atom contact distance in angstroms.
+            excluded_sequence_neighbors: Maximum same-chain sequence distance
+                to omit from the contact count.
+            sasa_probe_radius: FreeSASA solvent probe radius in angstroms.
+            sasa_resolution: Number of Lee-Richards slices per atom.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping_path = Path(mapping_path) if mapping_path is not None else None
@@ -77,6 +87,9 @@ class StructEncoder:
         self.chain_b = chain_b
         self.reference = read_optional_reference(reference_fasta)
         self.interface_reliable = interface_reliable
+        self.contact_radius = contact_radius
+        self.excluded_sequence_neighbors = excluded_sequence_neighbors
+        self.sasa_options = dict(sasa_probe_radius=sasa_probe_radius, sasa_resolution=sasa_resolution)
         self.read_mutations(path)
 
     def read_mutations(self, path: str | Path) -> None:
@@ -91,7 +104,7 @@ class StructEncoder:
         """Compute features for mapped sites with a matching wild-type residue.
 
         Returns:
-            S01–S06 feature dictionaries keyed by (reference position, wild-type
+            S01-S06 feature dictionaries keyed by (reference position, wild-type
             residue). The result is empty if the structure or map is unavailable
             or no requested site passes the filters.
         """
@@ -112,13 +125,16 @@ class StructEncoder:
         if not positions:
             return {}
 
-        geometry = contact_features(mapped, partner, positions.keys())
+        geometry = contact_features(
+            mapped, partner, positions.keys(), contact_radius=self.contact_radius,
+            excluded_sequence_neighbors=self.excluded_sequence_neighbors,
+        )
         with TemporaryDirectory() as directory:
             folder = Path(directory)
             tool_ids = write_cif_inputs(folder, target, partner)
-            asa_a = _run_surface(residue_asa, folder / "A.cif")
+            asa_a = _run_surface(residue_asa, folder / "A.cif", **self.sasa_options)
             dssp = _run_surface(residue_dssp, folder / "A.cif")
-            asa_ab = _run_surface(residue_asa, folder / "AB.cif") if partner else {}
+            asa_ab = _run_surface(residue_asa, folder / "AB.cif", **self.sasa_options) if partner else {}
 
         sites = {}
         for position, wt in positions.items():
@@ -139,11 +155,10 @@ class StructEncoder:
     def encode(self) -> None:
         """Write S01-S06 in place in input order.
 
-        S01 is isolated A ASA / WT maximum ASA; S02 is isolated A DSSP
-        (helix, strand or coil). S03 counts A contacts more than two
-        reference positions away. S04 is buried area ASA(A) - ASA(AB) in Å².
-        S05 is the shortest distance to B in Å; S06 counts contacting B
-        residues. Both contact counts use heavy atoms at or within 5 Å.
+        S01 is isolated A ASA divided by WT maximum ASA. S02 is isolated A
+        DSSP (helix, strand or coil). S03 counts nonlocal contacts on A. S04 is
+        buried area ASA(A) - ASA(AB) in Å². S05 is the shortest distance to B
+        in Å. S06 counts B residues within the heavy-atom contact radius.
         """
         sites = self._site_features()
         missing = dict.fromkeys(_FEATURES, np.nan)

@@ -9,11 +9,18 @@ Example:
 """
 
 import argparse
+from pathlib import Path
+import sys
 
 from Bio import Align
 from Bio import PDB
 from Bio import SeqIO
 import pandas as pd
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.utils.project_config import load_config
 
 
 AMINO_ACIDS_3TO1 = {
@@ -88,15 +95,7 @@ def semi_global_alignment(seq1: str, seq2: str) -> Align.Alignment:
     Raises:
         ValueError: If either sequence is empty.
     """
-    aligner = Align.PairwiseAligner(
-        match_score=2.0,
-        mismatch_score=-3.0,
-        open_gap_score=-5.0,
-        extend_gap_score=-0.5,
-        # Structures may omit residues at either end of the reference.
-        end_deletion_score=0.0,
-        mode="global",
-    )
+    aligner = Align.PairwiseAligner(mode="global", **load_config("prep")["residue_mapping"])
     return aligner.align(seq1, seq2)[0]
 
 

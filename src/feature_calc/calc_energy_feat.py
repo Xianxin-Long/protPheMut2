@@ -1,71 +1,97 @@
-"""Encode EvoEF stability (G01) and binding (G02) changes in kcal/mol."""
+"""Encode FoldX 5.1 stability (G01) and binding (G02) changes in kcal/mol."""
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 import json
 import logging
 import math
 from pathlib import Path
+from statistics import mean
 import subprocess
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory
 
 from src.utils.energy_structure import prepare_structure
-from src.utils.EvoEF import EvoEF
+from src.utils.foldx import FOLDX_RUNS, FoldX
 from src.utils.mutations import read_mutations
 from src.utils.struct_chains import read_optional_reference
 
 
-_BRANCHES = {"A": "G01", "AB": "G02"}
+def _call_foldx(operation, *args, **kwargs):
+    """Run a FoldX operation and let other jobs proceed if it fails.
 
+    Args:
+        operation: FoldX constructor or backend method to call.
+        *args: Positional arguments for the operation.
+        **kwargs: Keyword arguments for the operation.
 
-def _summary(runs):
-    """Summarize the single mutant/WT model pair produced by BuildMutant."""
-    delta = runs[0]["delta"] if runs else None
-    return {
-        "value": delta, "n_valid": int(delta is not None),
-        "sd": None, "range": 0.0 if delta is not None else None,
-        "runs": runs,
-    }
-
-
-def _call_evoef(operation, *args, **kwargs):
-    """Leave the feature missing on a backend failure and continue other jobs."""
+    Returns:
+        The operation's result, or None on an I/O, value, or subprocess error.
+    """
     try:
         return operation(*args, **kwargs)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        logging.getLogger(__name__).warning("EvoEF %s failed: %s", operation.__name__, error)
+        logging.getLogger(__name__).warning("FoldX %s failed: %s", operation.__name__, error)
         return None
+
+
+def _score_branch(backend, folder, jobs, groups):
+    """Score one FoldX branch and collect the models used for each mutation.
+
+    Args:
+        backend: Configured FoldX instance.
+        folder: Branch directory containing the prepared wild-type structure.
+        jobs: Mutation names mapped to FoldX substitutions.
+        groups: Pair of tool chain groups for the branch.
+
+    Returns:
+        Mean energy differences and the per-mutation model pair records.
+    """
+    scores = {}
+    model_pairs = {}
+    repaired = _call_foldx(backend.repair, folder)
+    if repaired is None:
+        return scores, model_pairs
+    for mutation, substitution in jobs.items():
+        runs = _call_foldx(backend.model, folder / mutation, repaired, substitution,
+                           binding=bool(groups[1]), groups=groups)
+        model_pairs[mutation] = runs or []
+        deltas = [run["delta"] for run in model_pairs[mutation] if run["delta"] is not None]
+        if deltas and len(deltas) == backend.number_of_runs:
+            scores[mutation] = mean(deltas)
+    return scores, model_pairs
 
 
 class EnergyEncoder:
     """Compute G01 on the mutated chain and G02 on the declared A/B chain groups.
 
-    Use author chain IDs and a one-based reference-to-structure mapping CSV.
-    The first chain of group A carries the mutation. Omit chain_b for a monomer.
-    encode() adds both features to mutations in input order. run_dir contains
-    the paired energies, their summary and the original EvoEF files.
+    Mutation positions count from one in the derived FASTA for the first chain
+    of group A. Use author chain IDs and omit chain_b for a monomer.
+    encode() adds both features to mutations in input order. Its optional
+    run directory makes the same single-chain models available to NetworkEncoder.
     """
 
     def __init__(
         self,
         path: str | Path,
         pdb_path: str | Path | None,
-        mapping_path: str | Path | None,
         *,
         chain_a: str | Sequence[str] = "A",
         chain_b: str | Sequence[str] | None = None,
         reference_fasta: str | Path | None = None,
         interface_reliable: bool = True,
-        output_dir: str | Path = "output/energy",
-        evoef_executable: str | Path | None = None,
+        foldx_executable: str | Path | None = None,
+        number_of_runs: int = FOLDX_RUNS,
+        temperature_kelvin: float = 298,
+        pH: float = 7,
+        ion_strength: float = 0.05,
+        peptide_break_distance: float = 1.8,
     ) -> None:
-        """Load mutations and configure the EvoEF stability and binding calculations.
+        """Load mutations and configure the FoldX stability and binding calculations.
 
         Args:
             path: Mutation file with an identifier and a substitution such as
                 A42V on each line.
             pdb_path: Path to the wild-type PDB or mmCIF file, or None.
-            mapping_path: CSV mapping one-based reference positions to author
-                residue numbers and insertion codes.
             chain_a: Author chain ID or sequence of IDs for group A. The first
                 chain carries the mutation.
             chain_b: Author chain ID or sequence of IDs for group B. Omit for
@@ -74,108 +100,68 @@ class EnergyEncoder:
                 check the wild-type residue at each site.
             interface_reliable: Whether to compute G02 when complex input is
                 available.
-            output_dir: Parent directory for each run's EvoEF files and
-                energy manifest.
-            evoef_executable: Optional path to EvoEF. Defaults to the installation
-                in tools/EvoEF or an executable on PATH.
+            foldx_executable: Path to the FoldX executable. If omitted, the
+                backend locates it.
+            number_of_runs: Number of paired FoldX models per substitution.
+            temperature_kelvin: FoldX calculation temperature in kelvin.
+            pH: Solution pH used for FoldX.
+            ion_strength: Solution ionic strength in molar units.
+            peptide_break_distance: C-N distance in angstroms at which a peptide break is recorded.
         """
         self.group_a = (chain_a,) if isinstance(chain_a, str) else tuple(chain_a)
         self.group_b = (chain_b,) if isinstance(chain_b, str) else tuple(chain_b or ())
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
-        self.mapping_path = Path(mapping_path) if mapping_path is not None else None
         self.reference = read_optional_reference(reference_fasta)
         self.interface_reliable = interface_reliable
-        self.output_dir = Path(output_dir)
-        self.evoef_executable = evoef_executable
+        self.foldx_executable = foldx_executable
+        self.foldx_options = dict(number_of_runs=number_of_runs, temperature_kelvin=temperature_kelvin,
+                                  pH=pH, ion_strength=ion_strength)
+        self.peptide_break_distance = peptide_break_distance
         self.read_mutations(path)
 
     def read_mutations(self, path: str | Path) -> None:
-        """Replace mutations in file order and clear the previous run's directory reference.
+        """Replace mutations in file order.
 
         Args:
             path: Text file with an identifier and one amino acid substitution per line.
         """
         self.mutations = read_mutations(path)
-        self.run_dir = None
 
-    def _save_manifest(self, manifest):
-        """Write the energy manifest to a temporary file before replacing the old copy.
-
-        Args:
-            manifest: JSON-serializable run context and per-variant results.
-        """
-        path = self.run_dir / "energy_manifest.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
-        temporary.replace(path)
-
-    def _score_branch(self, backend, branch, groups, variants):
-        """Repair the structure once, then score each mutant with its own matched wild type.
+    def encode(self, *, run_dir: str | Path | None = None) -> None:
+        """Calculate G01/G02 and optionally retain the models for network features.
 
         Args:
-            backend: EvoEF backend for structure repair and mutant modeling.
-            branch: A for single-chain stability (G01), or AB for binding
-                between chain groups (G02).
-            groups: Two groups of EvoEF chain IDs. The second group is an
-                empty string for a single-chain calculation.
-            variants: Filtered variant records whose G01 or G02 summaries
-                are updated in place.
+            run_dir: Empty directory owned by the caller. When supplied, it retains
+                the residue map, model files, and G01 pair manifest. By default
+                the encoder cleans up its private temporary directory.
         """
-        feature = _BRANCHES[branch]
-        folder = self.run_dir / branch
-        repaired = _call_evoef(backend.repair, folder)
-        if repaired is None:
-            return
-        for variant in variants:
-            model_dir = folder / variant["variant_id"]
-            directory = model_dir.relative_to(self.run_dir).as_posix()
-            runs = _call_evoef(backend.model, model_dir, repaired, variant["substitution"],
-                               binding=branch == "AB", groups=groups)
-            result = _summary(runs or [])
-            result["directory"] = directory
-            variant[feature] = result
+        stability, binding = {}, {}
+        workspace = TemporaryDirectory(prefix="foldx-") if run_dir is None else nullcontext(run_dir)
+        with workspace as directory:
+            folder = Path(directory)
+            sites, groups, _ = prepare_structure(
+                self.pdb_path, self.group_a, self.group_b, folder,
+                peptide_break_distance=self.peptide_break_distance)
+            jobs = {}
+            for record in self.mutations:
+                pos, wt = record["position"], record["wt"]
+                site = sites.get(pos)
+                reference_matches = self.reference is None or self.reference[pos - 1:pos] == wt
+                if site and site["complete_backbone"] and site["wt"] == wt and reference_matches:
+                    jobs[record["mutation"]] = f"{wt}A{site['tool_number']}{record['mut']}"
 
-    def encode(self) -> None:
-        """Write G01/G02 in input order, with NaN for an unavailable energy difference."""
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.run_dir = Path(mkdtemp(prefix="evoef-", dir=self.output_dir)).resolve()
-        sites, groups, context = prepare_structure(
-            self.pdb_path, self.mapping_path, self.group_a, self.group_b, self.run_dir)
-
-        variants = {}
-        jobs = []
-        for record in self.mutations:
-            key, pos, wt = record["mutation"], record["position"], record["wt"]
-            if key in variants:
-                continue
-            site = sites.get(pos)
-            variant = {"variant_id": key, "ref_position": pos, "site": site,
-                       "substitution": f"{wt}A{site['tool_number']}{record['mut']}" if site else None,
-                       "G01": _summary([]), "G02": _summary([])}
-            variants[key] = variant
-            reference_matches = self.reference is None or self.reference[pos - 1:pos] == wt
-            if site and site["complete_backbone"] and site["wt"] == wt and reference_matches:
-                jobs.append(variant)
-
-        backend = _call_evoef(EvoEF, self.evoef_executable) if jobs else None
-        manifest = {
-            "unit": "kcal/mol", "difference": "mutant - matched wild type",
-            "required_pairs": 1, "sd_ddof": 1, "structure": context,
-            "author_chain_groups": [self.group_a, self.group_b], "tool_chain_groups": groups,
-            "interface_reliable": self.interface_reliable,
-            "input_order": [r["mutation"] for r in self.mutations], "variants": variants,
-            "evoef": backend.metadata if backend else None,
-        }
-        self._save_manifest(manifest)
-        if backend is not None:
-            self._score_branch(backend, "A", ("A", ""), jobs)
-            self._save_manifest(manifest)
-            if self.interface_reliable and (self.run_dir / "AB" / "input.pdb").is_file():
-                self._score_branch(backend, "AB", groups, jobs)
-                self._save_manifest(manifest)
+            backend = _call_foldx(FoldX, self.foldx_executable, **self.foldx_options) if jobs else None
+            if backend is not None:
+                stability, pairs = _score_branch(backend, folder / "A", jobs, ("A", ""))
+                if run_dir is not None:
+                    variants = {name: {"G01": {"directory": f"A/{name}", "runs": runs}}
+                                for name, runs in pairs.items()}
+                    manifest = {"foldx": backend.metadata, "required_pairs": backend.number_of_runs,
+                                "variants": variants}
+                    (folder / "energy_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                if self.interface_reliable and (folder / "AB" / "input.pdb").is_file():
+                    binding, _ = _score_branch(backend, folder / "AB", jobs, groups)
 
         for record in self.mutations:
-            variant = variants[record["mutation"]]
-            for feature in _BRANCHES.values():
-                value = variant[feature]["value"]
-                record[feature] = value if value is not None else math.nan
+            record["G01"] = stability.get(record["mutation"], math.nan)
+            record["G02"] = binding.get(record["mutation"], math.nan)

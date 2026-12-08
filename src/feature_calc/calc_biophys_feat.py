@@ -1,11 +1,11 @@
-"""Calculate biophysical differences P01–P06 in mutation-file order."""
+"""Calculate biophysical differences P01-P06 in mutation-file order."""
 
 from math import nan
 
 from src.utils.mutations import read_mutations
 
 
-# Kyte–Doolittle hydropathy index
+# Kyte-Doolittle hydropathy index
 # AAindex: KYTJ820101
 HYDROPHOBICITY = {
     "A":  1.8, "C":  2.5, "D": -3.5, "E": -3.5,

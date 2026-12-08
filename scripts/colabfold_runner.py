@@ -11,7 +11,7 @@ Python API::
     from scripts.colabfold_runner import run_colabfold
     files = run_colabfold("data/SHP2/SHP2.fasta", "results/SHP2", True, name="SHP2_wt")
 
-Prediction settings match the official AlphaFold2 notebook defaults checked on
+The shipped settings match the AlphaFold2 notebook defaults checked on
 2026-11-03. Predictions use the CPU on macOS and CUDA on Linux and Windows
 (WSL). An existing A3M and cached model weights allow offline prediction.
 """
@@ -32,28 +32,28 @@ import tempfile
 
 
 _ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(_ROOT))
+
+from src.utils.project_config import load_config
+
+
 _ENV = _ROOT / "tools" / "localcolabfold" / ".venv"
 _WEIGHTS = _ROOT / "tools" / "localcolabfold" / "weights"
 _NOTEBOOK = "https://github.com/sokrypton/ColabFold/blob/84c27d9cc500489fd9b97545d2325b9d00f251d5/AlphaFold2.ipynb"
 _DEFAULTS = {
-    "num_models": 5, "num_recycles": 3,
-    "recycle_early_stop_tolerance": None, "model_order": [1, 2, 3, 4, 5],
-    "initial_guess": None, "num_ensemble": 1, "model_type": "auto",
+    "initial_guess": None, "model_type": "auto",
     "msa_mode": "mmseqs2_uniref_env", "use_templates": False,
     "custom_template_path": None, "custom_template_cache_path": None,
-    "num_relax": 0, "relax_max_iterations": 200, "relax_tolerance": 2.39,
-    "relax_stiffness": 10.0, "relax_max_outer_iterations": 3,
     "keep_existing_results": False, "rank_by": "auto",
     "pair_mode": "unpaired_paired", "pairing_strategy": "greedy",
-    "host_url": "https://api.colabfold.com", "random_seed": 0, "num_seeds": 1,
-    "recompile_padding": 10, "zip_results": False,
+    "host_url": "https://api.colabfold.com", "zip_results": False,
     "save_single_representations": False, "save_pair_representations": False,
     "skip_output": [], "jobname_prefix": None, "save_all": False,
     "save_recycles": False, "use_dropout": False, "use_gpu_relax": False,
-    "stop_at_score": 100.0, "dpi": 200, "max_seq": None, "max_extra_seq": None,
     "pdb_hit_file": None, "local_pdb_path": None, "use_cluster_profile": True,
     "calc_extra_ptm": False, "use_probs_extra": True,
-    "max_template_date": "2100-01-01", "max_template_hits": 20,
+    "max_template_date": "2100-01-01",
     "use_fuse": True, "use_bfloat16": True, "use_fast_kernels": False,
     "kernel_backend": "auto", "compile_mode": "tuned", "max_msa": None,
 }
@@ -75,8 +75,8 @@ def run_colabfold(input_path: str | Path, output_path: str | Path,
             when requested. Same-name MSA files are replaced.
             MSA-only leaves an existing PDB intact.
         predict_structure: False generates MSA only and does not require a GPU.
-            True generates all five notebook-default models in a temporary
-            directory, then exports only the top-ranked PDB.
+            True runs the configured models in a temporary directory, then
+            exports the top-ranked PDB.
         name: Optional output prefix. A single query produces <name>_paired.a3m,
             <name>_unpaired.a3m and optional <name>.pdb.
             Multiple queries use <name>_<query> as their prefix.
@@ -95,8 +95,7 @@ def run_colabfold(input_path: str | Path, output_path: str | Path,
         A category without homologs is represented by its query-only baseline.
         An A3M input is reused through ColabFold's own parser, without a web call.
 
-    Model settings are fixed to notebook defaults: 5 models, 3 recycles, seed 0,
-    one seed, auto MSA depth, no templates, no relaxation and no dropout.
+    Numeric model settings and HTTP timeouts come from config/prep.json.
     Local paths, network timeouts and output-file selection are local adaptations.
     The worker runs separately, so it does not change the caller's JAX/network state.
     """
@@ -116,16 +115,14 @@ def run_colabfold(input_path: str | Path, output_path: str | Path,
     dispatch = _ROOT / ".cache" / "colabfold-dispatch"
     dispatch.mkdir(parents=True, exist_ok=True)
     worker_code = (
-        "import importlib.util,json,sys; from pathlib import Path; "
-        "s=importlib.util.spec_from_file_location('_colabfold_worker',sys.argv[1]); "
-        "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-        "r=m._run_local(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4]=='1',json.loads(sys.argv[6])); "
-        "Path(sys.argv[5]).write_text(json.dumps(r),encoding='utf-8')"
+        "import json,sys; from pathlib import Path; "
+        "from scripts.colabfold_runner import _run_local; "
+        "r=_run_local(Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3]=='1',json.loads(sys.argv[5])); "
+        "Path(sys.argv[4]).write_text(json.dumps(r),encoding='utf-8')"
     )
     with tempfile.TemporaryDirectory(prefix="call-", dir=dispatch) as temporary:
         reply = Path(temporary) / "result.json"
-        arguments = [str(Path(__file__).resolve()), str(source), str(output),
-                     "1" if predict_structure else "0", str(reply)]
+        arguments = [str(source), str(output), "1" if predict_structure else "0", str(reply)]
         if os.name == "nt":
             command = ["wsl.exe", "-d", os.environ.get("COLABFOLD_WSL_DISTRO", "Ubuntu"),
                        "--cd", str(_ROOT), "--exec", _wsl_path(str(_ENV / "bin" / "python")),
@@ -243,7 +240,7 @@ def _check_a3m(path):
         raise ValueError(f"Invalid or empty A3M query: {path}")
 
 
-def _configure_runtime(predict_structure):
+def _configure_runtime(predict_structure, http):
     use_cuda = predict_structure and sys.platform != "darwin"
     os.environ["JAX_PLATFORMS"] = "cuda,cpu" if use_cuda else "cpu"
     if predict_structure and not use_cuda:
@@ -259,9 +256,10 @@ def _configure_runtime(predict_structure):
     if os.environ.get("COLABFOLD_FORCE_IPV4", "1") != "0":
         urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
     original_request = requests.sessions.Session.request
+    timeout = (http["connect_timeout_seconds"], http["read_timeout_seconds"])
 
     def request_with_timeout(self, method, url, **kwargs):
-        kwargs["timeout"] = (30, 60)
+        kwargs["timeout"] = timeout
         return original_request(self, method, url, **kwargs)
 
     requests.sessions.Session.request = request_with_timeout
@@ -340,12 +338,32 @@ def _capture_msa_categories(work, name):
             setattr(batch, attribute, provider)
 
 
+def _best_prediction(work, name, result, options):
+    """Verify ranked output for this query, allowing an explicitly lowered early-stop score."""
+    ranks = result["rank"][0] if result["rank"] else []
+    expected = options["num_models"] * options["num_seeds"]
+    if not 0 < len(ranks) <= expected or len(set(ranks)) != len(ranks):
+        return None
+    if len(ranks) < expected and options["stop_at_score"] >= 100:
+        return None
+    if not (work / f"{name}.done.txt").is_file():
+        return None
+    for rank in ranks:
+        pdb = work / f"{name}_unrelaxed_{rank}.pdb"
+        if not pdb.is_file() or not pdb.stat().st_size:
+            return None
+    kind = "relaxed" if options["num_relax"] > 0 else "unrelaxed"
+    best = work / f"{name}_{kind}_{ranks[0]}.pdb"
+    return best if best.is_file() and best.stat().st_size else None
+
+
 def _run_local(source, output, predict_structure, name=None):
     from importlib.metadata import version
     records = _name_queries(_read_queries(source), name)
     if version("colabfold") != "1.6.3":
         raise RuntimeError("Notebook defaults were verified for installed ColabFold 1.6.3")
-    _configure_runtime(predict_structure)
+    settings = load_config("prep")
+    _configure_runtime(predict_structure, settings["colabfold_http"])
     from colabfold.batch import get_queries, run, set_model_type
     from colabfold.download import download_alphafold_params
     from colabfold.utils import setup_logging
@@ -366,25 +384,31 @@ def _run_local(source, output, predict_structure, name=None):
                 chains = sequence.split(":")
                 is_complex = len(chains) > 1
                 queries = [(name, chains if is_complex else chains[0], None, None)]
-            options = dict(_DEFAULTS)
-            options["model_order"] = list(_DEFAULTS["model_order"])
+            options = {**_DEFAULTS, **settings["colabfold"]}
+            options["model_order"] = list(options["model_order"])
             options["skip_output"] = []
             options["model_type"] = set_model_type(is_complex, "auto")
-            options["num_models"] = 5 if predict_structure else 0
+            if predict_structure:
+                model_order = options["model_order"]
+                if (any(type(i) is not int or not 1 <= i <= 5 for i in model_order)
+                        or len(set(model_order)) != len(model_order)):
+                    raise ValueError("colabfold.model_order must contain distinct AlphaFold model IDs from 1 to 5")
+                if type(options["num_models"]) is not int or not 1 <= options["num_models"] <= len(model_order):
+                    raise ValueError("colabfold.num_models must be between 1 and the length of model_order")
+                if type(options["num_seeds"]) is not int or options["num_seeds"] < 1:
+                    raise ValueError("colabfold.num_seeds must be positive")
+            else:
+                options["num_models"] = 0
             setup_logging(work / "log.txt")
             if predict_structure:
                 download_alphafold_params(options["model_type"], _WEIGHTS)
             with _server_lock(), _capture_msa_categories(work, name):
-                run(queries=queries, result_dir=work, is_complex=is_complex,
-                    data_dir=_WEIGHTS, user_agent="colabfold/local-function/1.6.3",
-                    prediction_callback=None, feature_dict_callback=None, **options)
+                result = run(queries=queries, result_dir=work, is_complex=is_complex,
+                             data_dir=_WEIGHTS, user_agent="colabfold/local-function/1.6.3",
+                             prediction_callback=None, feature_dict_callback=None, **options)
             a3m = work / f"{name}.a3m"
-            pdbs = list(work.glob(f"{name}_unrelaxed_rank_*.pdb"))
-            best = list(work.glob(f"{name}_unrelaxed_rank_001_*.pdb"))
-            if (not a3m.is_file() or a3m.stat().st_size == 0 or
-                    (predict_structure and (len(pdbs) != 5 or len(best) != 1 or
-                     not (work / f"{name}.done.txt").is_file() or
-                     any(path.stat().st_size == 0 for path in pdbs)))):
+            best = _best_prediction(work, name, result, options) if predict_structure else None
+            if not a3m.is_file() or not a3m.stat().st_size or (predict_structure and best is None):
                 details = (work / "log.txt").read_text(encoding="utf-8")[-5000:]
                 raise RuntimeError(f"ColabFold did not finish query {name}:\n{details}")
             _check_a3m(a3m)
@@ -396,8 +420,8 @@ def _run_local(source, output, predict_structure, name=None):
                 _check_a3m(path)
             for path in category_files:
                 _copy_atomic(path, output / path.name)
-            if predict_structure:
-                _copy_atomic(best[0], output / f"{name}.pdb")
+            if best is not None:
+                _copy_atomic(best, output / f"{name}.pdb")
             exported.append({"name": name, "paired_a3m": f"{name}_paired.a3m",
                              "unpaired_a3m": f"{name}_unpaired.a3m",
                              "pdb": f"{name}.pdb" if predict_structure else None})

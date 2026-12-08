@@ -1,0 +1,5 @@
+/tools/localcolabfold/.venv/
+/tools/localcolabfold/weights/
+/.cache/colabfold-*/
+/tmp/msa-server.lock
+__pycache__/
