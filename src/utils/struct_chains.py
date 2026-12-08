@@ -1,10 +1,12 @@
 """Select observed protein heavy atoms and map reference sites to chain residues."""
 
 from collections import Counter, defaultdict
-import csv
+from dataclasses import dataclass
+from functools import cached_property
+from math import isqrt
 from pathlib import Path
 
-from Bio.Data.PDBData import protein_letters_3to1
+from Bio.Data.PDBData import protein_letters_3to1, protein_letters_3to1_extended
 from Bio.PDB import MMCIFParser, PDBParser
 from Bio.PDB.Chain import Chain
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
@@ -12,88 +14,276 @@ from Bio.PDB.Model import Model
 from Bio.PDB.Residue import Residue
 import numpy as np
 
-from scripts.residue_mapping import read_fasta_1
+
+ResidueID = tuple[int, str]
 
 
-def unique_residue_pairs(pairs):
-    """Keep residue correspondences that are unique in both directions.
+@dataclass(frozen=True)
+class ChainSequence:
+    """One query letter and optional author residue ID at each sequence position."""
 
-    Args:
-        pairs: Reference position and residue ID pairs. A missing ID is None.
+    chain_id: str
+    sequence: str
+    residue_ids: tuple[ResidueID | None, ...]
+    observed_only: bool = False
 
-    Returns:
-        A mapping in input order, with None for ambiguous or missing sites.
-        Identical pairs count once, including repeated unmapped records.
+    def __post_init__(self):
+        if len(self.sequence) != len(self.residue_ids):
+            raise ValueError("Each query position requires one residue mapping entry")
+        counts = Counter(self.residue_ids)
+        if any(key is not None and count > 1 for key, count in counts.items()):
+            object.__setattr__(self, "residue_ids", tuple(
+                key if counts[key] == 1 else None for key in self.residue_ids
+            ))
+
+    @cached_property
+    def _query_positions(self) -> dict[ResidueID, int]:
+        return {key: pos for pos, key in enumerate(self.residue_ids, 1) if key is not None}
+
+    def query_position(self, number: int, insertion_code: str = "") -> int | None:
+        """Return the one-based query index for a unique author number and insertion code."""
+        return self._query_positions.get((number, insertion_code.strip()))
+
+    def sequence_distances(self) -> tuple[int, ...]:
+        """Sequence coordinates used only for the intrachain contact neighbour filter."""
+        if not self.observed_only:
+            return tuple(range(1, len(self.sequence) + 1))
+        distances = [1]
+        for before, after in zip(self.residue_ids, self.residue_ids[1:]):
+            # Keep forward author-number gaps in coordinate-only structures,
+            # and count inserted residues as distinct sequence neighbours.
+            step = max(1, after[0] - before[0]) if before and after else 1
+            distances.append(distances[-1] + step)
+        return tuple(distances)
+
+
+def _first_model(path: Path) -> Model:
+    parser = MMCIFParser(QUIET=True) if path.suffix.lower() in {".cif", ".mmcif"} else PDBParser(QUIET=True)
+    return next(parser.get_structure("wt", path).get_models())
+
+
+def _sequence_residues(chain: Chain):
+    """Include amino acids from the coordinate records, in file order."""
+    for residue in chain:
+        if residue.is_disordered() == 2:
+            selected = min(_conformers(residue), key=lambda item: item[0], default=None)
+            if selected is not None:
+                residue = selected[1]
+        letter = protein_letters_3to1_extended.get(residue.resname)
+        if letter is None and residue.id[0] == " " and residue.resname == "UNK":
+            letter = "X"
+        if letter is not None and residue.id[0] != "W":
+            yield (residue.id[1], residue.id[2].strip()), letter
+
+
+def protein_chain_ids(path: str | Path) -> tuple[str, ...]:
+    """Author IDs of chains containing amino acid coordinates in the first model."""
+    model = _first_model(Path(path))
+    return tuple(chain.id for chain in model if next(_sequence_residues(chain), None) is not None)
+
+
+def _map_pdb_segments(sequence: str, entries: list[tuple[ResidueID, str]]) -> tuple:
+    """Locate contiguous runs of known author sites in the declared sequence.
+
+    Earliest and latest ordered placements agree exactly when a run has a unique
+    start. Repeats with multiple valid placements therefore stay unmapped.
     """
-    distinct = dict.fromkeys(pairs)
-    references = Counter(pos for pos, residue in distinct)
-    residues = Counter(residue for pos, residue in distinct)
-    return {pos: residue if references[pos] == 1 and residues[residue] == 1 else None
-            for pos, residue in distinct}
+    blocks = []
+    for index, (key, letter) in enumerate(entries):
+        if index:
+            (previous, previous_code), _ = entries[index - 1]
+            number, code = key
+            adjacent = (number == previous + 1 and not code) or (
+                number == previous and code and ord(code) == ord(previous_code or "@") + 1
+            )
+        if not index or not adjacent:
+            blocks.append([])
+        blocks[-1].append((key, letter))
+    ids = _place_runs(sequence, blocks)
+    if ids is not None:
+        return ids
+    return _unambiguous_matches(sequence, entries)
 
 
-def read_author_mapping(path: str | Path) -> dict[int, tuple[int, str] | None]:
-    """Read a reference-to-author map, preserving missing reference sites.
+def _place_runs(sequence, blocks):
+    """Map runs with the same earliest and latest feasible start in sequence."""
+    fragments = ["".join(letter for _, letter in block) for block in blocks]
+    left, right = [], []
+    start, end = 0, len(sequence)
+    for fragment in fragments:
+        offset = sequence.find(fragment, start)
+        if offset < 0:
+            return None
+        left.append(offset)
+        start = offset + len(fragment)
+    for fragment in reversed(fragments):
+        end = sequence.rfind(fragment, 0, end)
+        right.append(end)
+    ids = [None] * len(sequence)
+    for block, first, last in zip(blocks, left, reversed(right)):
+        if first == last:
+            for pos, (key, _) in enumerate(block, first):
+                ids[pos] = key
+    return tuple(ids)
 
-    Args:
-        path: Mapping CSV produced by residue_mapping.py.
 
-    Returns:
-        Author number and insertion code per reference site, or None when the
-        row is unmapped or its correspondence is ambiguous.
+def _unambiguous_matches(sequence, entries):
+    """Keep residue pairs shared by every longest common subsequence.
+
+    An exact pair can be the kth match of an optimal alignment if its best
+    prefix and suffix together give the optimal total. When only one pair
+    can occupy rank k, every optimal alignment agrees on its coordinates.
     """
-    pairs = []
-    with open(path, newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            try:
-                pos = int(row["ref_pos"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            try:
-                residue = int(row["struct_resnum"]), (row.get("insertion_code") or "").strip()
-            except (KeyError, TypeError, ValueError):
-                residue = None
-            pairs.append((pos, residue))
-    return unique_residue_pairs(pairs)
+    def extend(lengths, equal):
+        candidates = np.maximum(lengths[1:], lengths[:-1] + equal)
+        np.maximum.accumulate(candidates, out=lengths[1:])
+
+    # Store only a checkpoint per block. Reconstructing its prefix rows for
+    # the backward pass needs O(query length * sqrt(observed length)) space.
+    letters = np.array(list(sequence))
+    block_size = max(1, isqrt(len(entries)))
+    forward = np.zeros(len(letters) + 1, dtype=np.int32)
+    checkpoints = []
+    for start in range(0, len(entries), block_size):
+        checkpoints.append((start, forward.copy()))
+        for _, aa in entries[start:start + block_size]:
+            extend(forward, letters == aa)
+
+    length = forward[-1]
+    counts = np.zeros(length, dtype=int)
+    source = np.zeros(length, dtype=int)
+    destination = np.zeros(length, dtype=int)
+    suffix = np.zeros_like(forward)
+    for start, forward in reversed(checkpoints):
+        prefixes = []
+        for _, aa in entries[start:start + block_size]:
+            prefixes.append(forward.copy())
+            extend(forward, letters == aa)
+        for offset in reversed(range(len(prefixes))):
+            i = start + offset
+            equal = letters == entries[i][1]
+            before = prefixes[offset][:-1]
+            columns = np.flatnonzero(equal & (before + 1 + suffix[1:] == length))
+            ranks = before[columns]
+            np.add.at(counts, ranks, 1)
+            source[ranks] = i
+            destination[ranks] = columns
+            extend(suffix[::-1], equal[::-1])
+
+    ids = [None] * len(sequence)
+    for rank in np.flatnonzero(counts == 1):
+        ids[destination[rank]] = entries[source[rank]][0]
+    return tuple(ids)
 
 
-def mapped_residues(path: str | Path, target: Chain) -> dict[int, Residue]:
-    """Map reference positions to observed residues by author number and insertion code.
+def _pdb_chain_sequence(path, chain_id, serial, observed):
+    declared, missing = [], {}
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if line.startswith("SEQRES") and line[11:12] == chain_id:
+                declared.extend(protein_letters_3to1_extended.get(aa, "X") for aa in line[19:70].split())
+            elif line.startswith("REMARK 465") and line[19:20] == chain_id:
+                model = line[11:14].strip()
+                number = line[21:26].strip()
+                if (not model or model == str(serial)) and number.lstrip("-").isdigit():
+                    key = int(number), line[26:27].strip()
+                    missing[key] = protein_letters_3to1_extended.get(line[15:18], "X")
+    if not declared:
+        return _observed_sequence(chain_id, observed)
+    ordered = observed
+    if missing and all(a[0] < b[0] for a, b in zip(observed, observed[1:])):
+        # REMARK 465 identifies absent residues explicitly by author number.
+        # Merge in author order only when coordinate order follows that scheme.
+        ordered = sorted((missing | dict(observed)).items())
+    sequence = "".join(declared)
+    return ChainSequence(chain_id, sequence, _map_pdb_segments(sequence, ordered))
 
-    Args:
-        path: Mapping CSV produced by residue_mapping.py.
-        target: Target chain with the original author residue numbers.
 
-    Returns:
-        Observed target-chain residues keyed by one-based reference position.
-    """
+def _cif_chain_sequence(path, chain_id, observed):
+    cif = MMCIF2Dict(path)
+    prefix = "_pdbx_poly_seq_scheme."
+    slots = defaultdict(set)
+    author_ids = defaultdict(set)
+    for i, chain in enumerate(cif.get(prefix + "pdb_strand_id", [])):
+        if chain != chain_id:
+            continue
+        pos = int(cif[prefix + "seq_id"][i])
+        slots[pos].add(protein_letters_3to1_extended.get(cif[prefix + "mon_id"][i], "X"))
+        for field in ("pdb_seq_num", "auth_seq_num"):
+            numbers = cif.get(prefix + field)
+            if numbers and numbers[i].lstrip("-").isdigit():
+                codes = cif.get(prefix + "pdb_ins_code")
+                code = codes[i] if codes and codes[i] not in {".", "?"} else ""
+                author_ids[pos].add((int(numbers[i]), code))
+                break
+
+    entities = set()
+    atom_prefix = "_atom_site."
+    model_numbers = cif.get(atom_prefix + "pdbx_PDB_model_num")
+    for i, chain in enumerate(cif[atom_prefix + "auth_asym_id"]):
+        if chain != chain_id or (model_numbers and model_numbers[i] != model_numbers[0]):
+            continue
+        label_ids = cif.get(atom_prefix + "label_seq_id")
+        if not label_ids or not label_ids[i].isdigit():
+            continue
+        pos = int(label_ids[i])
+        entity_ids = cif.get(atom_prefix + "label_entity_id")
+        if entity_ids:
+            entities.add(entity_ids[i])
+        number = cif[atom_prefix + "auth_seq_id"][i]
+        if number.lstrip("-").isdigit():
+            code = cif[atom_prefix + "pdbx_PDB_ins_code"][i]
+            author_ids[pos].add((int(number), code if code not in {".", "?"} else ""))
+    for i, entity in enumerate(cif.get("_entity_poly_seq.entity_id", [])):
+        if entities == {entity}:
+            pos = int(cif["_entity_poly_seq.num"][i])
+            slots[pos].add(protein_letters_3to1_extended.get(cif["_entity_poly_seq.mon_id"][i], "X"))
+    if not slots:
+        # Some exports provide only the canonical one-letter polymer sequence.
+        sequences = cif.get("_entity_poly.pdbx_seq_one_letter_code_can", [])
+        for entity, sequence in zip(cif.get("_entity_poly.entity_id", []), sequences):
+            if entities == {entity}:
+                for pos, letter in enumerate("".join(sequence.split()).upper(), 1):
+                    slots[pos].add(letter)
+    if not slots:
+        return _observed_sequence(chain_id, observed)
+    sequence, ids = [], []
+    for pos in range(1, max(slots) + 1):
+        letters, keys = slots[pos], author_ids[pos]
+        sequence.append(next(iter(letters)) if len(letters) == 1 else "X")
+        ids.append(next(iter(keys)) if len(letters) == len(keys) == 1 else None)
+    return ChainSequence(chain_id, "".join(sequence), tuple(ids))
+
+
+def _observed_sequence(chain_id, observed):
+    return ChainSequence(chain_id, "".join(aa for _, aa in observed),
+                         tuple(key for key, _ in observed), observed_only=True)
+
+
+def read_chain_sequence(path: str | Path, chain_id: str) -> ChainSequence:
+    """Build the MSA query and its author residue mapping from a single structure."""
+    path = Path(path)
+    model = _first_model(path)
+    if chain_id not in model:
+        raise ValueError(f"Chain {chain_id!r} is absent from the first model in {path}")
+    observed = list(_sequence_residues(model[chain_id]))
+    if not observed:
+        raise ValueError(f"No protein coordinates for chain {chain_id!r} in {path}")
+    if path.suffix.lower() in {".cif", ".mmcif"}:
+        return _cif_chain_sequence(path, chain_id, observed)
+    return _pdb_chain_sequence(path, chain_id, model.serial_num, observed)
+
+
+def mapped_residues(mapping: ChainSequence, target: Chain) -> dict[int, Residue]:
+    """Look up every resolved target residue in the query's author coordinate map."""
     mapped = {}
-    for pos, residue in read_author_mapping(path).items():
-        if residue is not None:
-            number, insertion = residue
-            key = (" ", number, insertion or " ")
-            if key in target:
-                mapped[pos] = target[key]
+    for pos, key in enumerate(mapping.residue_ids, 1):
+        if key is not None:
+            number, code = key
+            residue = target.child_dict.get((" ", number, code or " "))
+            if residue is not None:
+                mapped[pos] = residue
     return mapped
-
-
-def read_optional_reference(path: str | Path | None) -> str | None:
-    """Read the optional reference sequence used to verify wild-type residues.
-
-    Args:
-        path: Path to the reference FASTA, or None to skip the sequence check.
-
-    Returns:
-        The first reference sequence, or None when no path was supplied. An
-        unreadable file or invalid record yields an empty string so that sites
-        requiring a reference sequence can be left unscored.
-    """
-    if path is None:
-        return None
-    try:
-        return read_fasta_1(path)
-    except (OSError, StopIteration, ValueError):
-        return ""
 
 
 def _conformers(residue):

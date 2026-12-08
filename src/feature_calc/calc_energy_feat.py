@@ -12,8 +12,8 @@ from tempfile import TemporaryDirectory
 
 from src.utils.energy_structure import prepare_structure
 from src.utils.foldx import FOLDX_RUNS, FoldX
-from src.utils.mutations import read_mutations
-from src.utils.struct_chains import read_optional_reference
+from src.utils.mutations import MutationInput, read_mutations
+from src.utils.struct_chains import ChainSequence
 
 
 def _call_foldx(operation, *args, **kwargs):
@@ -40,7 +40,7 @@ def _score_branch(backend, folder, jobs, groups):
     Args:
         backend: Configured FoldX instance.
         folder: Branch directory containing the prepared wild-type structure.
-        jobs: Mutation names mapped to FoldX substitutions.
+        jobs: Mutation names mapped to WT identity, FoldX number, and mutant identity.
         groups: Pair of tool chain groups for the branch.
 
     Returns:
@@ -51,7 +51,8 @@ def _score_branch(backend, folder, jobs, groups):
     repaired = _call_foldx(backend.repair, folder)
     if repaired is None:
         return scores, model_pairs
-    for mutation, substitution in jobs.items():
+    for mutation, (wt, number, mut) in jobs.items():
+        substitution = f"{wt}A{number}{mut}"
         runs = _call_foldx(backend.model, folder / mutation, repaired, substitution,
                            binding=bool(groups[1]), groups=groups)
         model_pairs[mutation] = runs or []
@@ -64,20 +65,20 @@ def _score_branch(backend, folder, jobs, groups):
 class EnergyEncoder:
     """Compute G01 on the mutated chain and G02 on the declared A/B chain groups.
 
-    Mutation positions count from one in the derived FASTA for the first chain
-    of group A. Use author chain IDs and omit chain_b for a monomer.
+    The shared residue map links the mutation file's author numbers to query
+    positions and the prepared FoldX model. Omit chain_b for a monomer.
     encode() adds both features to mutations in input order. Its optional
     run directory makes the same single-chain models available to NetworkEncoder.
     """
 
     def __init__(
         self,
-        path: str | Path,
+        path: MutationInput,
         pdb_path: str | Path | None,
+        residue_map: ChainSequence,
         *,
         chain_a: str | Sequence[str] = "A",
         chain_b: str | Sequence[str] | None = None,
-        reference_fasta: str | Path | None = None,
         interface_reliable: bool = True,
         foldx_executable: str | Path | None = None,
         number_of_runs: int = FOLDX_RUNS,
@@ -89,15 +90,13 @@ class EnergyEncoder:
         """Load mutations and configure the FoldX stability and binding calculations.
 
         Args:
-            path: Mutation file with an identifier and a substitution such as
-                A42V on each line.
+            path: A mutation file or normalized mutation records in input order.
             pdb_path: Path to the wild-type PDB or mmCIF file, or None.
+            residue_map: Author residues and query positions for the target chain.
             chain_a: Author chain ID or sequence of IDs for group A. The first
                 chain carries the mutation.
             chain_b: Author chain ID or sequence of IDs for group B. Omit for
                 a monomer.
-            reference_fasta: Optional FASTA whose first sequence is used to
-                check the wild-type residue at each site.
             interface_reliable: Whether to compute G02 when complex input is
                 available.
             foldx_executable: Path to the FoldX executable. If omitted, the
@@ -111,7 +110,8 @@ class EnergyEncoder:
         self.group_a = (chain_a,) if isinstance(chain_a, str) else tuple(chain_a)
         self.group_b = (chain_b,) if isinstance(chain_b, str) else tuple(chain_b or ())
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
-        self.reference = read_optional_reference(reference_fasta)
+        self.residue_map = residue_map
+        self.tool_sites: dict[tuple[int, str], int] = {}
         self.interface_reliable = interface_reliable
         self.foldx_executable = foldx_executable
         self.foldx_options = dict(number_of_runs=number_of_runs, temperature_kelvin=temperature_kelvin,
@@ -119,20 +119,20 @@ class EnergyEncoder:
         self.peptide_break_distance = peptide_break_distance
         self.read_mutations(path)
 
-    def read_mutations(self, path: str | Path) -> None:
+    def read_mutations(self, path: MutationInput) -> None:
         """Replace mutations in file order.
 
         Args:
-            path: Text file with an identifier and one amino acid substitution per line.
+            path: A mutation file or normalized mutation records.
         """
-        self.mutations = read_mutations(path)
+        self.mutations = read_mutations(path, target=self.residue_map)
 
     def encode(self, *, run_dir: str | Path | None = None) -> None:
         """Calculate G01/G02 and optionally retain the models for network features.
 
         Args:
             run_dir: Empty directory owned by the caller. When supplied, it retains
-                the residue map, model files, and G01 pair manifest. By default
+                the model files and G01 pair manifest. By default
                 the encoder cleans up its private temporary directory.
         """
         stability, binding = {}, {}
@@ -140,21 +140,26 @@ class EnergyEncoder:
         with workspace as directory:
             folder = Path(directory)
             sites, groups, _ = prepare_structure(
-                self.pdb_path, self.group_a, self.group_b, folder,
+                self.pdb_path, self.group_a, self.group_b, folder, self.residue_map,
                 peptide_break_distance=self.peptide_break_distance)
+            self.tool_sites = {(pos, site["wt"]): site["tool_number"] for pos, site in sites.items()}
             jobs = {}
+            requested_jobs = []
             for record in self.mutations:
                 pos, wt = record["position"], record["wt"]
                 site = sites.get(pos)
-                reference_matches = self.reference is None or self.reference[pos - 1:pos] == wt
-                if site and site["complete_backbone"] and site["wt"] == wt and reference_matches:
-                    jobs[record["mutation"]] = f"{wt}A{site['tool_number']}{record['mut']}"
+                if site and site["complete_backbone"] and site["wt"] == wt:
+                    jobs[record["mutation"]] = (wt, site["tool_number"], record["mut"])
+                    requested_jobs.append(record["mutation"])
+                else:
+                    requested_jobs.append(None)
 
             backend = _call_foldx(FoldX, self.foldx_executable, **self.foldx_options) if jobs else None
             if backend is not None:
                 stability, pairs = _score_branch(backend, folder / "A", jobs, ("A", ""))
                 if run_dir is not None:
-                    variants = {name: {"G01": {"directory": f"A/{name}", "runs": runs}}
+                    variants = {name: {"G01": {"directory": f"A/{name}", "runs": runs,
+                                               "tool_number": jobs[name][1]}}
                                 for name, runs in pairs.items()}
                     manifest = {"foldx": backend.metadata, "required_pairs": backend.number_of_runs,
                                 "variants": variants}
@@ -162,6 +167,6 @@ class EnergyEncoder:
                 if self.interface_reliable and (folder / "AB" / "input.pdb").is_file():
                     binding, _ = _score_branch(backend, folder / "AB", jobs, groups)
 
-        for record in self.mutations:
-            record["G01"] = stability.get(record["mutation"], math.nan)
-            record["G02"] = binding.get(record["mutation"], math.nan)
+        for record, job in zip(self.mutations, requested_jobs, strict=True):
+            record["G01"] = stability.get(job, math.nan)
+            record["G02"] = binding.get(job, math.nan)

@@ -13,7 +13,7 @@ from typing import Literal
 import numpy as np
 from src.utils import direct_coupling_analysis as dca
 from src.utils import entropy, log_likelihood_ratio
-from src.utils.mutations import read_mutations
+from src.utils.mutations import MutationInput, read_mutations
 
 
 _AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
@@ -385,7 +385,7 @@ class EvolEncoder:
 
     def __init__(
         self,
-        path: str,
+        path: MutationInput,
         msa: EncodedMSA | None,
         is_complex: bool,
         *,
@@ -398,8 +398,7 @@ class EvolEncoder:
         """Loads mutation records and stores their alignment context.
 
         Args:
-            path: Path to the mutation file, with two whitespace-separated
-                fields per line. The second field uses notation such as A42V.
+            path: Two-column mutation file or parsed mutation records.
             msa: Independently searched chain A alignment for E01-E03. For a
                 multichain unpaired export, select chain zero before encoding.
                 A declared paired alignment here supplies only the E04 branch.
@@ -433,11 +432,12 @@ class EvolEncoder:
     @classmethod
     def from_a3m(
         cls,
-        path: str | Path,
+        path: MutationInput,
         target_a3m: str | Path,
         paired_a3m: str | Path | None = None,
         *,
         target_source: Literal["independent", "unpaired"] = "unpaired",
+        expected_target_sequence: str | None = None,
         msa_min_coverage: float = 0.5,
         reference_positions: Sequence[int] | None = None,
         paired_construct: PairedConstruct | None = None,
@@ -448,10 +448,12 @@ class EvolEncoder:
         """Prepare the independent and paired alignments for feature calculation.
 
         Args:
-            path: Two-column mutation file in reference coordinates.
+            path: Two-column mutation file or parsed records in query coordinates.
             target_a3m: Target-chain search or ColabFold unpaired alignment.
             paired_a3m: Optional ColabFold paired alignment of target and partner.
             target_source: Search provenance for the target alignment.
+            expected_target_sequence: PDB-derived target sequence. If given,
+                alignments must carry this query in its one-based sequence coordinates.
             msa_min_coverage: Minimum standard-residue fraction for target rows.
             reference_positions: Optional full-reference position for each target
                 column, using zero for query gaps.
@@ -465,32 +467,43 @@ class EvolEncoder:
             An encoder ready for encode() with both alignments in input order.
         """
         target = MSAEncoder.from_a3m(target_a3m, source=target_source)
+        # Chain selection may discard all rows if an unpaired search has no
+        # independent hits. The original target query is still verifiable.
+        start, stop = target.chain_slices[0]
+        target_query = target.records[0][1][start:stop]
         if target_source == "unpaired" and len(target.chain_slices) > 1:
             target.select_chain(0)
-        target.filter_msa_by_coverage(msa_min_coverage)
         positions = None if reference_positions is None else np.asarray(reference_positions)
+        if expected_target_sequence is not None:
+            if len(target.chain_slices) != 1 or target_query.replace("-", "") != expected_target_sequence:
+                raise ValueError("Target A3M query does not match the PDB target sequence")
+            if positions is not None:
+                occupied = np.array([aa != "-" for aa in target_query])
+                query_positions = np.where(occupied, occupied.cumsum(), 0)
+                if not np.issubdtype(positions.dtype, np.integer) or not np.array_equal(positions, query_positions):
+                    raise ValueError("Target reference_positions disagree with the PDB query coordinates")
+            if paired_construct is not None and paired_construct.a_positions is not None:
+                query_positions = np.arange(1, len(expected_target_sequence) + 1)
+                if not np.array_equal(paired_construct.a_positions, query_positions):
+                    raise ValueError("Paired a_positions disagree with the PDB query coordinates")
+        target.filter_msa_by_coverage(msa_min_coverage)
         paired = None
         if paired_a3m is not None:
-            paired = MSAEncoder.from_a3m(paired_a3m, source="paired").encode_msa()
+            alignment = MSAEncoder.from_a3m(paired_a3m, source="paired")
+            if expected_target_sequence is not None:
+                start, stop = alignment.chain_slices[0]
+                if alignment.records[0][1][start:stop].replace("-", "") != expected_target_sequence:
+                    raise ValueError("Paired A3M target query does not match the PDB target sequence")
+            paired = alignment.encode_msa()
         return cls(
-            str(path), target.encode_msa(reference_positions=positions), paired is not None,
+            path, target.encode_msa(reference_positions=positions), paired is not None,
             paired_msa=paired, paired_construct=paired_construct,
             verified_pairs=None if verified_pairs is None else np.asarray(verified_pairs),
             dca_settings=dca_settings, alpha=alpha,
         )
 
-    def read_mutations(self, path: str) -> None:
-        """Replaces mutation records with entries read from a text file.
-
-        Args:
-            path: Path to a file with an identifier and a mutation such as
-                A42V on each line. Residue positions are one-based.
-
-        Raises:
-            OSError: If the mutation file cannot be read.
-            ValueError: If a line does not have two fields or its mutation
-                position cannot be parsed as an integer.
-        """
+    def read_mutations(self, path: MutationInput) -> None:
+        """Read a mutation file or copy the supplied records for this encoder."""
         self.mutations = read_mutations(path)
 
     def encode(self) -> None:

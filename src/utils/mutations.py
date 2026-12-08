@@ -1,33 +1,50 @@
-"""Read the one-based substitutions shared by the feature encoders."""
+"""Read substitutions and resolve PDB author sites into MSA query positions."""
 
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.utils.struct_chains import ChainSequence
+
+MutationInput = str | Path | Iterable[Mapping]
+_AUTHOR_SUBSTITUTION = re.compile(r"([A-Z])(-?[0-9]+)([A-Za-z]?)([A-Z])")
 
 
-def read_mutations(path: str | Path) -> list[dict]:
-    """Reads single amino acid substitutions in file order.
+def read_mutations(path_or_records: MutationInput, *, target: "ChainSequence | None" = None) -> list[dict]:
+    """Read a two-column mutation file or copy already parsed records in order.
 
-    Args:
-        path: Text file with two whitespace-separated fields per line. The
-            first field is ignored. The second specifies a substitution such
-            as A12V, where 12 is the one-based residue position.
-
-    Returns:
-        A list of records in input order. Each record contains the original
-        substitution string (mutation), wild-type residue (wt), integer
-        residue position (position), and mutant residue (mut).
-
-    Raises:
-        ValueError: If a line does not have exactly two fields or the residue
-            position cannot be parsed as an integer.
+    With a target chain, the numeric part is a PDB author residue number,
+    optionally followed by an insertion code (e.g. I13AV). The resulting
+    position is one-based in the query sequence, or None for an unresolved
+    site or WT mismatch. Without a target, plain numeric positions are
+    one-based sequence indices and author sites with insertion codes stay
+    unresolved. Each encoder receives its own copy of the records.
     """
+    if not isinstance(path_or_records, (str, Path)):
+        return [dict(record) for record in path_or_records]
+
     records = []
-    with open(path) as handle:
-        for line in handle:
-            _, mutation = line.split()
-            records.append({
-                "mutation": mutation,
-                "wt": mutation[0],
-                "position": int(mutation[1:-1]),
-                "mut": mutation[-1],
-            })
+    with open(path_or_records, encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            fields = line.split()
+            if len(fields) != 2:
+                raise ValueError(f"{path_or_records}:{line_number}: expected a label and a substitution")
+            label, mutation = fields
+            match = _AUTHOR_SUBSTITUTION.fullmatch(mutation)
+            if match is None:
+                raise ValueError(f"{path_or_records}:{line_number}: invalid PDB substitution {mutation!r}")
+            wt, number, insertion, mut = match.groups()
+            author_number = int(number)
+            record = {"mutation": mutation, "wt": wt, "mut": mut}
+            if target is None:
+                record["position"] = None if insertion else author_number
+            else:
+                position = target.query_position(author_number, insertion)
+                if position is not None and target.sequence[position - 1] != wt:
+                    position = None
+                record.update(label=label, author_number=author_number, insertion_code=insertion,
+                              position=position)
+            records.append(record)
     return records

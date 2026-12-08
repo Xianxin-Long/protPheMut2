@@ -1,11 +1,4 @@
 {
-  "residue_mapping": {
-    "match_score": 2.0,
-    "mismatch_score": -3.0,
-    "open_gap_score": -5.0,
-    "extend_gap_score": -0.5,
-    "end_deletion_score": 0.0
-  },
   "colabfold": {
     "num_models": 5,
     "model_order": [1, 2, 3, 4, 5],

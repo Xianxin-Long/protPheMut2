@@ -7,8 +7,8 @@ from Bio.PDB.PDBExceptions import PDBException
 import numpy as np
 from scipy.linalg import eigh
 
-from src.utils.mutations import read_mutations
-from src.utils.struct_chains import mapped_residues, read_chains, read_optional_reference
+from src.utils.mutations import MutationInput, read_mutations
+from src.utils.struct_chains import ChainSequence, mapped_residues, read_chains
 
 try:
     import prody
@@ -109,12 +109,11 @@ class DynamicsEncoder:
 
     def __init__(
         self,
-        path: str | Path,
+        records: MutationInput,
         pdb_path: str | Path | None,
-        mapping_path: str | Path | None,
+        mapping: ChainSequence,
         *,
-        chain_a: str = "A",
-        reference_fasta: str | Path | None = None,
+        chain_a: str | None = None,
         gnm_cutoff: float = 7.0,
         gnm_gamma: float = 1.0,
         anm_cutoff: float = 15.0,
@@ -124,13 +123,10 @@ class DynamicsEncoder:
         """Load mutations and specify how reference positions map to the wild-type chain.
 
         Args:
-            path: Mutation file with an identifier and one substitution per line.
+            records: Mapped mutation records or a file in author coordinates.
             pdb_path: Wild-type PDB or mmCIF file. Only the first model is used.
-            mapping_path: CSV mapping reference positions to author residue
-                numbers and insertion codes.
+            mapping: Query sequence and its author residue identifiers.
             chain_a: Author chain ID of the target chain carrying the mutations.
-            reference_fasta: Optional FASTA whose first sequence is used to
-                check the wild-type residue at each requested position.
             gnm_cutoff: GNM contact distance cutoff in angstroms.
             gnm_gamma: GNM spring constant.
             anm_cutoff: ANM contact distance cutoff in angstroms.
@@ -138,22 +134,15 @@ class DynamicsEncoder:
             zero_mode_tolerance: Eigenvalue threshold for both models.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
-        self.mapping_path = Path(mapping_path) if mapping_path is not None else None
-        self.chain_a = chain_a
-        self.reference = read_optional_reference(reference_fasta)
+        self.mapping = mapping
+        if chain_a is not None and chain_a != mapping.chain_id:
+            raise ValueError("The target chain must match the sequence mapping")
+        self.chain_a = mapping.chain_id
         self.model_options = dict(
             gnm_cutoff=gnm_cutoff, gnm_gamma=gnm_gamma, anm_cutoff=anm_cutoff,
             anm_gamma=anm_gamma, zero_mode_tolerance=zero_mode_tolerance,
         )
-        self.read_mutations(path)
-
-    def read_mutations(self, path: str | Path) -> None:
-        """Replace the current mutation records with those in the file, in order.
-
-        Args:
-            path: Text file with an identifier and one amino acid substitution per line.
-        """
-        self.mutations = read_mutations(path)
+        self.mutations = read_mutations(records, target=mapping)
 
     def _site_features(self) -> dict:
         """Map whole-chain feature values to the requested reference positions.
@@ -161,11 +150,11 @@ class DynamicsEncoder:
         Returns:
             D01-D04 feature dictionaries keyed by (reference position, wild-type residue).
         """
-        if self.pdb_path is None or self.mapping_path is None:
+        if self.pdb_path is None:
             return {}
         try:
             target, _ = read_chains(self.pdb_path, self.chain_a, None)
-            mapped = mapped_residues(self.mapping_path, target)
+            mapped = mapped_residues(self.mapping, target)
         except (OSError, PDBException, ValueError, KeyError, StopIteration):
             return {}
 
@@ -176,7 +165,7 @@ class DynamicsEncoder:
             residue = mapped.get(pos)
             if (residue is not None and residue.id in node_indices
                     and protein_letters_3to1[residue.resname] == wt
-                    and (self.reference is None or self.reference[pos - 1:pos] == wt)):
+                    and self.mapping.sequence[pos - 1] == wt):
                 positions[pos, wt] = node_indices[residue.id]
         if not positions:
             return {}

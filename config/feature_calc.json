@@ -1,12 +1,10 @@
 {
   "chains": {
-    "chain_a": "A",
-    "chain_b": "B",
+    "chain_a": "auto",
+    "chain_b": "auto",
     "interface_reliable": true
   },
   "evolution": {
-    "target_source": "unpaired",
-    "reference_positions": null,
     "paired_construct": null,
     "verified_pairs": null,
     "msa_min_coverage": 0.5,

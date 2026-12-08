@@ -2,7 +2,7 @@
 
 from math import nan
 
-from src.utils.mutations import read_mutations
+from src.utils.mutations import MutationInput, read_mutations
 
 
 # Kyte-Doolittle hydropathy index
@@ -45,30 +45,16 @@ _SCALES = {
 class BiophysEncoder:
     """Adds mutant-minus-wild-type biophysical features to mutation records."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: MutationInput) -> None:
         """Load single amino acid substitutions for encoding.
 
         Args:
-            path: Mutation file with an identifier and a substitution such as
-                A42V on each line.
+            path: Mutation file or parsed mutation records.
         """
         self.read_mutations(path)
 
-    def read_mutations(self, path: str) -> None:
-        """Replaces mutation records with entries read from a text file.
-
-        Existing records and their features are preserved if reading or parsing
-        fails. New records replace them only after the whole file is parsed.
-
-        Args:
-            path: Path to a file with an identifier and a mutation such as
-                A42V on each line. Residue positions are one-based.
-
-        Raises:
-            OSError: If the mutation file cannot be read.
-            ValueError: If a line does not have two fields or its mutation
-                position cannot be parsed as an integer.
-        """
+    def read_mutations(self, path: MutationInput) -> None:
+        """Read a mutation file or copy the supplied records for this encoder."""
         self.mutations = read_mutations(path)
 
     def encode(self) -> None:

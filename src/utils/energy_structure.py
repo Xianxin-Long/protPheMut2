@@ -1,6 +1,5 @@
 """Prepare energy calculation inputs and map tool residue IDs to author IDs."""
 
-import csv
 from itertools import accumulate, pairwise
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase, digits
@@ -13,15 +12,11 @@ from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from Bio.PDB.Model import Model
 from Bio.PDB.PDBExceptions import PDBConstructionException
 
-from src.utils.struct_chains import _protein_chain, sequence_residue_ids
+from src.utils.struct_chains import ChainSequence, _protein_chain
 
 
 _TOOL_CHAINS = ascii_uppercase + ascii_lowercase + digits
 _BACKBONE = {"N", "CA", "C", "O"}
-_MAP_FIELDS = (
-    "author_chain", "author_number", "insertion_code", "ref_pos",
-    "tool_chain", "tool_number", "wt", "complete_backbone", "missing_input_atoms",
-)
 
 
 def missing_heavy_atoms(aa, atoms):
@@ -107,21 +102,23 @@ def _tool_numbers(residues, author_chain, ends, peptide_break_distance=1.8):
 
 def prepare_structure(
     pdb_path: Path | None, group_a: tuple[str, ...],
-    group_b: tuple[str, ...], folder: Path, *, peptide_break_distance: float = 1.8,
+    group_b: tuple[str, ...], folder: Path, residue_map: ChainSequence, *,
+    peptide_break_distance: float = 1.8,
 ):
-    """Write the residue map and unrepaired PDB inputs from the first assembly model.
+    """Build in-memory target sites and write the PDB inputs used by FoldX.
 
     Positions count from one in the target chain's derived FASTA sequence.
     If a sequence site maps successfully, write the first chain of group A.
     Also write the complex when group B is specified and both groups are
-    complete. The mapping CSV retains unmatched reference sites.
+    complete.
 
     Args:
         pdb_path: Path to the PDB or mmCIF assembly, or None.
         group_a: Author chain IDs in group A. The first chain carries the
             reference sequence mapping.
         group_b: Author chain IDs in group B, or an empty tuple for no partner.
-        folder: Directory for the mapping CSV and each branch's input.pdb.
+        folder: Directory for each branch's input.pdb.
+        residue_map: Query sequence and residue correspondence for group A's first chain.
         peptide_break_distance: C–N distance threshold for a peptide break
             when assigning tool residue numbers, in angstroms.
 
@@ -132,12 +129,13 @@ def prepare_structure(
     """
     if pdb_path is None:
         return {}, ("", ""), {"source_structure": None}
+    if not group_a or group_a[0] != residue_map.chain_id:
+        raise ValueError("The residue map must describe the first chain of group A")
     is_cif = pdb_path.suffix.lower() in {".cif", ".mmcif"}
     parser = MMCIFParser(QUIET=True) if is_cif else PDBParser(QUIET=True)
     try:
         model = next(parser.get_structure("wt", pdb_path).get_models())
         notes, ends = _source_notes(pdb_path, is_cif)
-        residue_ids = sequence_residue_ids(pdb_path, group_a[0]) if group_a and group_a[0] in model else ()
     except (OSError, ValueError, KeyError, StopIteration, PDBConstructionException):
         return {}, ("", ""), {"source_structure": str(pdb_path)}
 
@@ -153,10 +151,10 @@ def prepare_structure(
         "author_to_tool_chain": chain_ids, "excluded_chains": [
             ch.id for ch in model if ch.id not in chain_ids],
         "removed_residues": removed, "construct_annotations": notes,
-        "chain_coverage": {}, "backbone_breaks": {}, "residue_mapping": "residue_mapping.csv",
+        "chain_coverage": {}, "backbone_breaks": {},
     }
     folder.mkdir(parents=True, exist_ok=True)
-    rows, selected = [], {}
+    sites, selected = {}, {}
     for source, tool_id in chain_ids.items():
         chain = _protein_chain(model, source, tool_id)
         if not chain:
@@ -168,34 +166,15 @@ def prepare_structure(
         selected[source] = Chain(tool_id)
         for residue, number in zip(residues, numbers):
             _, author_number, insertion = residue.id
-            aa = protein_letters_3to1[residue.resname]
-            row = {"author_chain": source, "author_number": author_number,
-                   "insertion_code": insertion.strip(), "tool_chain": tool_id,
-                   "tool_number": number, "wt": aa,
-                   "complete_backbone": _BACKBONE.issubset(residue.child_dict),
-                   "missing_input_atoms": " ".join(missing_heavy_atoms(aa, residue.child_dict))}
-            rows.append(row)
+            if source == residue_map.chain_id:
+                pos = residue_map.query_position(author_number, insertion.strip())
+                aa = protein_letters_3to1[residue.resname]
+                if pos is not None and residue_map.sequence[pos - 1] == aa:
+                    sites[pos] = {"tool_number": number, "wt": aa,
+                                  "complete_backbone": _BACKBONE.issubset(residue.child_dict)}
             chain.detach_child(residue.id)
             residue.id = (" ", number, " ")
             selected[source].add(residue)
-
-    sites = {}
-    if residue_ids:
-        target = {(r["author_number"], r["insertion_code"]): r for r in rows
-                  if r["author_chain"] == group_a[0]}
-        for pos, residue in enumerate(residue_ids, start=1):
-            row = target.get(residue)
-            if row is None:
-                number, insertion = residue or (None, "")
-                rows.append({"author_chain": group_a[0], "author_number": number,
-                             "insertion_code": insertion, "ref_pos": pos})
-            else:
-                row["ref_pos"] = pos
-                sites[pos] = row
-    with (folder / context["residue_mapping"]).open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=_MAP_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
 
     if not sites:
         return sites, groups, context
