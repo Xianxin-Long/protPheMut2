@@ -76,6 +76,10 @@ def _method_options(options):
 def _evolution_features(records, queries, config, num_thread=1):
     """Search for wild-type alignments and score all evolutionary features.
 
+    For one selected partner, E04 defaults to both full query sequences and
+    all ColabFold paired rows. An explicit construct or row mask overrides
+    the corresponding default.
+
     Args:
         records: Parsed mutation records in input order.
         queries: Target chain sequence followed by the optional partner chain.
@@ -88,7 +92,14 @@ def _evolution_features(records, queries, config, num_thread=1):
     """
     evolution = config["evolution"]
     defaults = config["source_defaults"]["evolution"]
-    construct = evolution["paired_construct"]
+    construct = None
+    if len(queries) == 2:
+        target, partner = queries
+        options = evolution.get("paired_construct")
+        if options is None:
+            construct = PairedConstruct(target.sequence, partner.sequence, b_start=1, b_end=len(partner.sequence))
+        else:
+            construct = PairedConstruct(**options)
     dca = DCASettings(
         identity_threshold=defaults["identity_threshold"], **_method_options(defaults["dca"] | evolution["dca"]),
     )
@@ -98,13 +109,13 @@ def _evolution_features(records, queries, config, num_thread=1):
         fasta.write_text("".join(f">chain_{q.chain_id}\n{q.sequence}\n" for q in queries),
                          encoding="ascii")
         result, = run_colabfold(fasta, folder, predict_structure=False)
-        paired = result["paired_a3m"] if len(queries) == 2 and construct is not None else None
+        paired = result["paired_a3m"] if construct is not None else None
         evo = EvolEncoder.from_a3m(
             records, result["unpaired_a3m"], paired, target_source="unpaired",
             msa_min_coverage=evolution["msa_min_coverage"], expected_target_sequence=queries[0].sequence,
             num_thread=num_thread,
-            paired_construct=PairedConstruct(**construct) if construct else None,
-            verified_pairs=evolution["verified_pairs"], dca_settings=dca,
+            paired_construct=construct, verified_pairs=evolution.get("verified_pairs"),
+            use_all_paired_rows=True, dca_settings=dca,
         )
     evo.encode()
     return evo.mutations

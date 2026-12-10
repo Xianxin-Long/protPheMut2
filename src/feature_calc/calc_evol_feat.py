@@ -406,7 +406,7 @@ class EvolEncoder:
         is_complex: Whether the paired E04 calculation is enabled.
         paired_msa: Target-partner alignment for E04, if available.
         paired_construct: Registered query sequences and partner interval.
-        verified_pairs: Optional verification mask in paired alignment row order.
+        verified_pairs: Inclusion mask in paired alignment row order, if supplied.
         num_thread: Number of threads per IQ-TREE or plmc fit.
         dca_settings: Parameters for intrachain and cross-chain DCA fits.
     """
@@ -435,8 +435,7 @@ class EvolEncoder:
             paired_msa: A|B alignment for E04, in its own reference coordinates.
             paired_construct: Registered reference queries and full partner interval.
                 Omit when no construct is available; E04 will be missing.
-            verified_pairs: Boolean mask in paired_msa row order, including the
-                query. True identifies a row verified upstream for both chains.
+            verified_pairs: Boolean mask selecting input pairs, including the query.
             num_thread: Number of threads per IQ-TREE or plmc fit.
             dca_settings: Fit and quality settings for the two independent models.
             alpha: Legacy keyword accepted for callers using the former frequency score.
@@ -471,6 +470,7 @@ class EvolEncoder:
         reference_positions: Sequence[int] | None = None,
         paired_construct: PairedConstruct | None = None,
         verified_pairs: Sequence[bool] | None = None,
+        use_all_paired_rows: bool = False,
         num_thread: int = 1,
         dca_settings: dca.DCASettings = dca.DCASettings(),
         alpha: float = 1.0,
@@ -490,6 +490,8 @@ class EvolEncoder:
             paired_construct: Expected query sequences and partner interval.
             verified_pairs: Upstream verification mask in original paired A3M
                 row order, including the query.
+            use_all_paired_rows: Accept the pairing supplied by the A3M producer
+                for every row when no explicit mask is provided.
             num_thread: Number of threads per IQ-TREE or plmc fit.
             dca_settings: Sequence weighting, fit, and quality parameters.
             alpha: Legacy keyword. Potts substitution scores use the DCA settings.
@@ -531,6 +533,8 @@ class EvolEncoder:
                 if alignment.records[0][1][start:stop].replace("-", "") != expected_target_sequence:
                     raise ValueError("Paired A3M target query does not match the PDB target sequence")
             paired = alignment.encode_msa()
+            if use_all_paired_rows and verified_pairs is None:
+                verified_pairs = np.ones(len(alignment.records), dtype=bool)
         return cls(
             path, target.encode_msa(reference_positions=positions), paired is not None,
             paired_msa=paired, paired_construct=paired_construct,

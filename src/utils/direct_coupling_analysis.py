@@ -1,7 +1,7 @@
 """Scores intra- and cross-chain direct couplings using weighted plmDCA.
 
 E02 and E03 share a fit on an independently searched A alignment. E04 uses a
-separately fitted, verified A|B alignment. Inputs use MSAEncoder codes. Unknown
+separately fitted, paired A|B alignment. Inputs use MSAEncoder codes. Unknown
 residues are treated as gaps for deduplication and the 21-state Potts fit.
 """
 
@@ -380,7 +380,7 @@ def _calculate_chain_dca(encoded_msa, length_a, verified_pairs, reference_positi
         encoded_msa: Encoded alignment with the reference query first.
         length_a: Number of leading chain A columns. A following chain B
             selects a cross-chain fit.
-        verified_pairs: Boolean row mask marking verified pairs for a
+        verified_pairs: Boolean row mask selecting input pairs for a
             cross-chain fit. Unused for independent chain A input.
         reference_positions: Optional chain-local reference position per column.
         settings: Fit parameters and quality thresholds.
@@ -480,10 +480,9 @@ def calculate_cross_chain_dca(
             the construct-mapped query in row zero.
         chain_length_a: Number of leading A columns. The remaining columns
             belong to B.
-        verified_pairs: Boolean row mask marking upstream verification of
-            query mapping, homolog identity, species, and paralog resolution.
-            Unverified rows and rows lacking standard residues on either chain
-            are excluded before deduplication and weighting.
+        verified_pairs: Boolean row mask selecting the pairs to use, including
+            the query. All rows can be selected for a ColabFold paired alignment.
+            Selected rows need standard residues on both chains before fitting.
         reference_positions: Chain-local reference positions for A followed by
             B. None numbers each chain's ungapped query starting at one.
         settings: Fit parameters and depth and split-half stability thresholds.
@@ -492,7 +491,7 @@ def calculate_cross_chain_dca(
     Returns:
         A DCAResult with A-site scores from B partners. APC uses all retained
         columns before B partners are selected. An invalid reference map, an
-        unusable pairing mask, or an unverified query yields NaN scores.
+        unusable pairing mask, or an excluded query yields NaN scores.
 
     Raises:
         ValueError: If either chain has no columns at the specified boundary.
