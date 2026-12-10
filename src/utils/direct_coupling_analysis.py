@@ -373,15 +373,13 @@ def _score_model(msa, row_indices, length_a, settings, result, *, num_thread, sc
     return ranked_partners
 
 
-def _calculate_chain_dca(encoded_msa, length_a, verified_pairs, reference_positions, settings, num_thread):
+def _calculate_chain_dca(encoded_msa, length_a, reference_positions, settings, num_thread):
     """Fit the full alignment and apply the configured depth and split-half checks.
 
     Args:
         encoded_msa: Encoded alignment with the reference query first.
         length_a: Number of leading chain A columns. A following chain B
             selects a cross-chain fit.
-        verified_pairs: Boolean row mask selecting input pairs for a
-            cross-chain fit. Unused for independent chain A input.
         reference_positions: Optional chain-local reference position per column.
         settings: Fit parameters and quality thresholds.
         num_thread: Number of OpenMP threads for each plmc fit.
@@ -402,10 +400,7 @@ def _calculate_chain_dca(encoded_msa, length_a, verified_pairs, reference_positi
     valid_rows = (msa[:, :length_a] < 20).any(axis=1)
     cross_chain = length_a < length
     if cross_chain:
-        verified = np.asarray(verified_pairs)
-        if verified.shape != (n_rows,) or verified.dtype != bool:
-            return result
-        valid_rows &= verified & (msa[:, length_a:] < 20).any(axis=1)
+        valid_rows &= (msa[:, length_a:] < 20).any(axis=1)
     if not valid_rows[0]:
         return result
 
@@ -461,14 +456,13 @@ def calculate_intra_chain_dca(
     length = encoded_msa.shape[1]
     if chain_length_a is not None and chain_length_a != length:
         raise ValueError("Intra-chain DCA requires an independent A alignment")
-    return _calculate_chain_dca(encoded_msa, length, None, reference_positions, settings, num_thread)
+    return _calculate_chain_dca(encoded_msa, length, reference_positions, settings, num_thread)
 
 
 def calculate_cross_chain_dca(
     encoded_msa: np.ndarray,
     chain_length_a: int,
     *,
-    verified_pairs: np.ndarray | None = None,
     reference_positions: np.ndarray | None = None,
     settings: DCASettings = DCASettings(),
     num_thread: int = 1,
@@ -477,12 +471,10 @@ def calculate_cross_chain_dca(
 
     Args:
         encoded_msa: Two-dimensional encoded alignment, with A before B and
-            the construct-mapped query in row zero.
+            the construct-mapped query in row zero. Rows with standard
+            residues on both chains enter deduplication and weighting.
         chain_length_a: Number of leading A columns. The remaining columns
             belong to B.
-        verified_pairs: Boolean row mask selecting the pairs to use, including
-            the query. All rows can be selected for a ColabFold paired alignment.
-            Selected rows need standard residues on both chains before fitting.
         reference_positions: Chain-local reference positions for A followed by
             B. None numbers each chain's ungapped query starting at one.
         settings: Fit parameters and depth and split-half stability thresholds.
@@ -490,8 +482,8 @@ def calculate_cross_chain_dca(
 
     Returns:
         A DCAResult with A-site scores from B partners. APC uses all retained
-        columns before B partners are selected. An invalid reference map, an
-        unusable pairing mask, or an excluded query yields NaN scores.
+        columns before B partners are selected. An invalid reference map or
+        a query lacking standard residues on either chain yields NaN scores.
 
     Raises:
         ValueError: If either chain has no columns at the specified boundary.
@@ -499,5 +491,5 @@ def calculate_cross_chain_dca(
     if not 0 < chain_length_a < encoded_msa.shape[1]:
         raise ValueError("A paired alignment must contain columns for both A and B")
     return _calculate_chain_dca(
-        encoded_msa, chain_length_a, verified_pairs, reference_positions, settings, num_thread,
+        encoded_msa, chain_length_a, reference_positions, settings, num_thread,
     )

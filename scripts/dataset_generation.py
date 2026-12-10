@@ -76,9 +76,8 @@ def _method_options(options):
 def _evolution_features(records, queries, config, num_thread=1):
     """Search for wild-type alignments and score all evolutionary features.
 
-    For one selected partner, E04 defaults to both full query sequences and
-    all ColabFold paired rows. An explicit construct or row mask overrides
-    the corresponding default.
+    For one selected partner, E04 uses all ColabFold paired rows. The default
+    construct covers both full query sequences.
 
     Args:
         records: Parsed mutation records in input order.
@@ -114,8 +113,7 @@ def _evolution_features(records, queries, config, num_thread=1):
             records, result["unpaired_a3m"], paired, target_source="unpaired",
             msa_min_coverage=evolution["msa_min_coverage"], expected_target_sequence=queries[0].sequence,
             num_thread=num_thread,
-            paired_construct=construct, verified_pairs=evolution.get("verified_pairs"),
-            use_all_paired_rows=True, dca_settings=dca,
+            paired_construct=construct, dca_settings=dca,
         )
     evo.encode()
     return evo.mutations

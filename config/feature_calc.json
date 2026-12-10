@@ -6,7 +6,6 @@
   },
   "evolution": {
     "paired_construct": null,
-    "verified_pairs": null,
     "msa_min_coverage": 0.5,
     "dca": {
       "lambda_h": 0.01,
