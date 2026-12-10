@@ -101,10 +101,17 @@ def _node_features(
 
 
 class DynamicsEncoder:
-    """Add wild-type chain A dynamics features to mutation records in input order.
+    """Add wild-type target-chain dynamics features to mutations in input order.
 
     Substitutions at the same reference position share feature values. Both models
     and their whole-chain normalizations use all observed target-chain Calpha atoms.
+
+    Attributes:
+        mutations: Mutation records that receive D01-D04 during encoding.
+        pdb_path: Wild-type structure path, or None if unavailable.
+        mapping: Target sequence and its author residue identifiers.
+        chain_a: Author ID of the target chain.
+        model_options: GNM and ANM parameters used to score the chain.
     """
 
     def __init__(
@@ -132,6 +139,10 @@ class DynamicsEncoder:
             anm_cutoff: ANM contact distance cutoff in angstroms.
             anm_gamma: ANM spring constant.
             zero_mode_tolerance: Eigenvalue threshold for both models.
+
+        Raises:
+            ValueError: If chain_a disagrees with the mapping or a mutation
+                file row is malformed.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping = mapping

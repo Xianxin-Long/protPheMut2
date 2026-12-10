@@ -33,6 +33,18 @@ METRICS = ("MCC", "balanced_accuracy", "AUROC", "AP", "F1")
 
 
 def _read_dataset(path: Path) -> pd.DataFrame:
+    """Read a feature CSV and validate the fields needed for training.
+
+    Args:
+        path: CSV file produced by dataset generation.
+
+    Returns:
+        A data frame with string mutation IDs and labels, and missing values
+        for empty feature cells.
+
+    Raises:
+        ValueError: If a required column is absent or a mutation or label is blank.
+    """
     frame = pd.read_csv(
         path, dtype={"mutation": str, "label": str}, keep_default_na=False,
         na_values={name: [""] for name in FEATURE_IDS},
@@ -47,7 +59,13 @@ def _read_dataset(path: Path) -> pd.DataFrame:
 
 
 def _write_summary(results: list[dict], directory: Path) -> None:
-    """Average test metrics and macro curves with equal weight for each holdout."""
+    """Average test metrics and macro curves with equal weight for each holdout.
+
+    Args:
+        results: Nonempty sequence of holdout scores from evaluate_predictions.
+            ROC curves share a grid. PR curves are aligned by recall.
+        directory: Existing directory for summary.csv, roc.csv, and pr.csv.
+    """
     means = {metric: np.mean([r[metric] for r in results]) for metric in METRICS}
     pd.DataFrame([means]).to_csv(directory / "summary.csv", index=False)
 
@@ -63,7 +81,15 @@ def _write_summary(results: list[dict], directory: Path) -> None:
 
 
 def _publish(staged: Path, output_dir: Path) -> None:
-    """Serialize publication by concurrent runs targeting the same directory."""
+    """Publish staged files while holding an exclusive lock on the output directory.
+
+    Args:
+        staged: Directory containing the completed models and CSV files.
+        output_dir: Existing destination directory shared by concurrent runs.
+
+    Raises:
+        IsADirectoryError: If a destination filename already names a directory.
+    """
     fd = os.open(output_dir, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -78,7 +104,20 @@ def _publish(staged: Path, output_dir: Path) -> None:
 
 
 def run_ml(dataset: Path, output_dir: Path, *, config: dict) -> None:
-    """Fit on each training partition and score only its held-out rows."""
+    """Train five stacking models and evaluate each on its held-out rows.
+
+    Args:
+        dataset: Feature CSV with a mutation identifier and class label per row.
+        output_dir: Directory for fitted models, predictions for all rows,
+            and aggregate holdout metrics and curves.
+        config: ML configuration defining the splits, tuning, estimators,
+            stacking, and evaluation grid.
+
+    Raises:
+        ValueError: If the configuration specifies a seed count other than five
+            or fewer than two ROC grid points, or the dataset cannot supply
+            the required features, labels, or stratified partitions.
+    """
     seeds = config["data_split"]["holdout_seeds"]
     if len(seeds) != 5:
         raise ValueError("Configure five holdout_seeds, one for each model_1.pkl through model_5.pkl.")
@@ -145,6 +184,7 @@ def run_ml(dataset: Path, output_dir: Path, *, config: dict) -> None:
 
 
 def main() -> None:
+    """Train and evaluate models using the dataset and output paths from the CLI."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="Feature CSV produced by dataset_generation.py")
     parser.add_argument("output_dir", type=Path, help="Directory for four CSVs and five fitted models")

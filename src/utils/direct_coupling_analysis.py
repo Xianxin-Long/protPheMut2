@@ -1,11 +1,11 @@
 """Scores intra- and cross-chain direct couplings using weighted plmDCA.
 
-E03 uses an independently searched A alignment. E04 uses a separately fitted,
-verified A|B alignment. Inputs use the residue codes of MSAEncoder. Unknown
+E02 and E03 share a fit on an independently searched A alignment. E04 uses a
+separately fitted, verified A|B alignment. Inputs use MSAEncoder codes. Unknown
 residues are treated as gaps for deduplication and the 21-state Potts fit.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
@@ -27,7 +27,6 @@ class DCASettings:
         lambda_j: Positive regularization coefficient for pairwise couplings.
         max_iterations: Maximum number of optimizer iterations. Zero lets plmc
             run without an iteration cap.
-        num_threads: Number of OpenMP threads used by plmc, a positive integer.
         plmc_path: Path to the executable. When omitted, use the bundled binary
             if present, then look for plmc on PATH.
         min_neff_per_column: Minimum effective sequence count per retained column.
@@ -45,7 +44,6 @@ class DCASettings:
     lambda_h: float = 0.01
     lambda_j: float = 16.0
     max_iterations: int = 0
-    num_threads: int = 1
     plmc_path: str | Path | None = None
     min_neff_per_column: float | None = None
     min_half_overlap: float | None = None
@@ -56,118 +54,103 @@ class DCASettings:
     top_k: int = 3
 
 
-@dataclass(frozen=True)
-class DCAPartner:
-    """Coordinates and scores for one of a site's strongest partners.
-
-    Partners belong to chain A for an intra-chain fit and chain B for a
-    cross-chain fit.
-
-    Attributes:
-        column: Zero-based column within the partner chain before filtering.
-        reference_position: One-based position in the partner chain's reference.
-        raw_score: Frobenius norm of the coupling block in the zero-sum gauge.
-        corrected_score: Signed score after average product correction (APC).
-    """
-
-    column: int  # Zero-based column within the partner chain, before filtering.
-    reference_position: int  # One-based position in the supplied reference map.
-    raw_score: float
-    corrected_score: float
-
-
 @dataclass
 class DCAResult:
-    """Site scores, partner coordinates, and fit statistics for a DCA model.
+    """Feature scores and their mapping to the original alignment.
 
     Attributes:
-        scope: Alignment used for fitting, either A or the concatenated A|B.
-        settings: Fit parameters and quality thresholds.
         reference_positions: Chain-local reference positions for the original
-            alignment columns. An invalid explicit map produces an empty array.
-            Cropped or discontinuous constructs require a full-reference map.
-        chain_length_a: Number of chain A columns before filtering.
-        n_input: Number of sequences before row filtering and deduplication.
-        scores: Mean of the top-k APC-corrected partner scores at
-            each original zero-based A column. Unavailable scores and scores
-            that fail quality checks are NaN.
-        partners: Selected partners per site with a score from the full fit,
-            in descending order of corrected score.
-        row_indices: Original row indices of the deduplicated sequences fitted.
-        weights: Sequence weights in row_indices order.
-        columns: Zero-based original column indices retained for fitting.
-        coverage: Weighted fraction of standard amino acids at each original
-            alignment column.
-        iterations: Last reported iteration of a successful fit, if available.
-        half_overlap: Fraction of top-ranked partners shared by the two half-sample
-            fits at each assessed site. An unavailable comparison gives NaN.
+            alignment columns, or an empty array for an invalid map.
+        scores: Coupling scores keyed by zero-based chain A column index.
+            Unscored target sites have NaN values in the final result.
+        substitution_scores: Optional matrix of mutant-minus-wild-type log
+            probabilities with one row per chain A column and one column per
+            standard amino acid. Unscored rows contain NaN.
     """
-
-    scope: str
-    settings: DCASettings
     reference_positions: np.ndarray
-    chain_length_a: int
-    n_input: int
     scores: dict[int, float]
-    partners: dict[int, tuple[DCAPartner, ...]] = field(default_factory=dict)
-    row_indices: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
-    weights: np.ndarray = field(default_factory=lambda: np.empty(0))
-    columns: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
-    coverage: np.ndarray = field(default_factory=lambda: np.empty(0))
-    iterations: int | None = None
-    half_overlap: dict[int, float] = field(default_factory=dict)
-
-    @property
-    def n_eff(self) -> float:
-        """Effective sequence count, the sum of the deduplicated row weights."""
-        return float(self.weights.sum())
-
-    @property
-    def neff_per_column(self) -> float:
-        """Effective sequence count per retained column, or NaN for zero columns."""
-        return self.n_eff / len(self.columns) if self.columns.size else np.nan
+    substitution_scores: np.ndarray | None = None
 
 
-def _read_pair_norms(model_path, length, weights, q):
-    """Read zero-sum pairwise coupling norms from a float32 plmc v2 model.
+_PLMC_ALPHABET = b"-ACDEFGHIKLMNPQRSTVWY"
+
+
+def _read_model_scores(model_path, length, weights, wt_query=None):
+    """Read pair norms and optional WT-background substitution scores from plmc v2.
+
+    The fit uses no focus sequence. The supplied wild-type query therefore
+    defines the background for substitution scoring.
 
     Args:
-        model_path: Path to the binary model written by plmc.
-        length: Number of fitted alignment columns.
-        weights: Fitting weights in row order. Their reciprocals must match the
-            neighbor counts stored in the model.
-        q: Number of alphabet states, including the gap.
+        model_path: Path to the plmc v2 binary parameter file.
+        length: Number of alignment columns used in the fit.
+        weights: Per-sequence fitting weights used to verify the stored
+            neighbor counts.
+        wt_query: Optional standard amino acid codes (A=0 through Y=19) for
+            the wild type at the retained columns.
 
     Returns:
-        A symmetric matrix of Frobenius norms, or None if the file is missing,
-        its size is incorrect, or the stored weights disagree.
+        A square matrix of pair norms and an optional substitution-score
+        matrix with one row per retained site and columns in MSA amino acid
+        order. Returns None if the file, fitted parameters, or query is invalid.
     """
-    # Header and alphabet, row weights, query and site map, fields, then
-    # two upper triangles of float32 blocks (pair frequencies followed by J).
+    q = len(_PLMC_ALPHABET)
     triangle_bytes = length * (length - 1) // 2 * q * q * 4
     expected_size = 40 + q + 4 * len(weights) + length * (5 + 8 * q) + 2 * triangle_bytes
     if not model_path.is_file() or model_path.stat().st_size != expected_size:
         return None
 
     with model_path.open("rb") as model:
+        dimensions = np.fromfile(model, np.int32, count=4)
+        if not np.array_equal(dimensions, [length, q, len(weights), 0]):
+            return None
+        model.seek(40)
+        if model.read(q) != _PLMC_ALPHABET:
+            return None
         # Some Windows plmc builds misread supplied weights. Check the actual
         # stored neighbor counts before accepting a nominally converged fit.
-        model.seek(40 + q)
         neighbors = np.fromfile(model, np.float32, count=len(weights))
         if not np.allclose(neighbors, 1.0 / weights, rtol=1e-5):
             return None
+
+        substitution_scores = None
+        if wt_query is not None:
+            wt_query = np.asarray(wt_query)
+            if (wt_query.shape != (length,) or not np.issubdtype(wt_query.dtype, np.integer)
+                    or np.any(wt_query < 0) or np.any(wt_query >= q - 1)):
+                return None
+            # The file alphabet starts with a gap, followed by the MSA amino acids.
+            wt_states = wt_query.astype(np.intp) + 1
+            # Skip target letters, their int32 offsets and single-site frequencies.
+            model.seek(length * (5 + 4 * q), os.SEEK_CUR)
+            fields = np.fromfile(model, np.float32, count=length * q).reshape(length, q)
+            if not np.isfinite(fields).all():
+                return None
+            substitution_scores = fields.astype(np.float64)[:, 1:]
+            substitution_scores -= fields[np.arange(length), wt_states, None]
+
         model.seek(-triangle_bytes, os.SEEK_END)
-        scores = np.zeros((length, length), dtype=np.float64)
+        pair_norms = np.zeros((length, length), dtype=np.float64)
         for i in range(length - 1):
-            count = (length - i - 1) * q * q
-            blocks = np.fromfile(model, np.float32, count=count)
             # Blocks are stored in (j, a_i, a_j) order for this i.
+            n_right = length - i - 1
+            blocks = np.fromfile(model, np.float32, count=n_right * q * q)
             blocks = blocks.reshape(-1, q, q).astype(np.float64)
+            if not np.isfinite(blocks).all():
+                return None
+            if substitution_scores is not None:
+                # Each raw J contributes once to mutations at either endpoint.
+                j = np.arange(n_right)
+                right_wt = wt_states[i + 1:]
+                pair_wt = blocks[j, wt_states[i], right_wt][:, None]
+                substitution_scores[i] += (blocks[j, 1:, right_wt] - pair_wt).sum(axis=0)
+                substitution_scores[i + 1:] += blocks[:, wt_states[i], 1:] - pair_wt
+
             blocks -= blocks.mean(axis=1, keepdims=True)
             blocks -= blocks.mean(axis=2, keepdims=True)
             norms = np.linalg.norm(blocks, axis=(1, 2))
-            scores[i, i + 1:] = scores[i + 1:, i] = norms
-    return scores
+            pair_norms[i, i + 1:] = pair_norms[i + 1:, i] = norms
+    return pair_norms, substitution_scores
 
 
 def _fit_plmc(
@@ -179,8 +162,9 @@ def _fit_plmc(
     lambda_j: float,
     max_iterations: int,
     num_threads: int,
-) -> tuple[np.ndarray, int | None] | None:
-    """Fit a weighted 21-state Potts model and read its zero-sum coupling norms.
+    wt_query: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """Fit a weighted 21-state Potts model and score the requested features.
 
     Args:
         encoded_msa: Two-dimensional array of retained alignment columns in
@@ -192,14 +176,14 @@ def _fit_plmc(
         lambda_j: Regularization coefficient for pairwise couplings.
         max_iterations: Maximum number of optimizer iterations, or zero for no cap.
         num_threads: Number of OpenMP threads allocated to plmc.
+        wt_query: WT codes for the retained columns, or None to compute only pair norms.
 
     Returns:
-        A pair containing the symmetric coupling norm matrix and the last
-        reported iteration, if available. A launch, fit, or model validation
-        failure returns None.
+        Pair norms and (when requested) an L by
+        20 matrix of mutant-minus-WT log probabilities. Failure returns None.
     """
     length = encoded_msa.shape[1]
-    alphabet = b"-ACDEFGHIKLMNPQRSTVWY"
+    alphabet = _PLMC_ALPHABET
     letters = np.frombuffer(alphabet[1:] + alphabet[:1], dtype="S1")
 
     if plmc_path is None:
@@ -208,8 +192,9 @@ def _fit_plmc(
         plmc_path = bundled if bundled.is_file() else name
 
     with TemporaryDirectory() as directory:
-        msa_path = Path(directory) / "alignment.fasta"
-        weights_path = Path(directory) / "weights.txt"
+        inputs_dir = Path(directory)
+        msa_path = inputs_dir / "alignment.fasta"
+        weights_path = inputs_dir / "weights.txt"
         model_path = Path(directory) / "model.params"
         with msa_path.open("wb") as handle:
             for index, row in enumerate(encoded_msa):
@@ -220,7 +205,7 @@ def _fit_plmc(
             str(plmc_path), "-a", alphabet.decode("ascii"),
             "-w", str(weights_path), "-o", str(model_path),
             "-lh", str(lambda_h), "-le", str(lambda_j), "-lg", "0",
-            "-m", str(max_iterations), str(msa_path),
+            "-n", str(num_threads), "-m", str(max_iterations), str(msa_path),
         ]
         try:
             process = subprocess.run(
@@ -240,14 +225,10 @@ def _fit_plmc(
         if process.returncode != 0 or status != "Minimization success":
             return None
 
-        raw = _read_pair_norms(model_path, length, weights, len(alphabet))
-        if raw is None:
-            return None
-        steps = (line.partition("\t")[0] for line in reversed(lines))
-        return raw, next((int(step) for step in steps if step.isdecimal()), None)
+        return _read_model_scores(model_path, length, weights, wt_query)
 
 
-def _reference_map(query, length_a, reference_positions):
+def reference_map(query, length_a, reference_positions):
     """Map alignment columns to reference positions within each chain.
 
     Args:
@@ -268,6 +249,10 @@ def _reference_map(query, length_a, reference_positions):
         if (positions.shape != query.shape or not np.issubdtype(positions.dtype, np.integer)
                 or np.any(positions[query < 20] < 1)):
             return np.empty(0, dtype=int)
+        for chain_positions in (positions[:length_a], positions[length_a:]):
+            mapped = chain_positions[chain_positions > 0]
+            if len(np.unique(mapped)) != len(mapped):
+                return np.empty(0, dtype=int)
         return positions.copy()
     # An unknown query residue consumes a reference position; an alignment gap does not.
     residues = query != 20
@@ -279,7 +264,7 @@ def _reference_map(query, length_a, reference_positions):
 def _select_dca_columns(
     rows: np.ndarray, query: np.ndarray, weights: np.ndarray,
     settings: DCASettings,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> np.ndarray:
     """Select columns with a standard query residue and enough coverage and diversity.
 
     Args:
@@ -291,8 +276,7 @@ def _select_dca_columns(
         settings: Minimum coverage and residue diversity required for each column.
 
     Returns:
-        Original zero-based indices of retained columns and the weighted
-        coverage of every input column.
+        Original zero-based indices of retained columns.
     """
     valid = rows < 20
     coverage = np.average(valid, axis=0, weights=weights)
@@ -301,7 +285,7 @@ def _select_dca_columns(
     for col in np.flatnonzero(eligible):
         residues = rows[positive & valid[:, col], col]
         eligible[col] = np.unique(residues).size >= settings.min_distinct_amino_acids
-    return np.flatnonzero(eligible), coverage
+    return np.flatnonzero(eligible)
 
 
 def _apply_dca_apc(raw: np.ndarray) -> np.ndarray | None:
@@ -325,117 +309,99 @@ def _apply_dca_apc(raw: np.ndarray) -> np.ndarray | None:
     return corrected
 
 
-def _record_top_partners(raw, corrected, a_sites, candidates, offset, result):
-    """Store the top partners by signed APC score and their mean per site.
+def _score_model(msa, row_indices, length_a, settings, result, *, num_thread, score_substitutions=False):
+    """Fit one alignment subset and store the resulting feature scores.
 
     Args:
-        raw: Matrix of Frobenius norms between retained columns.
-        corrected: Matrix of APC-corrected scores aligned with raw.
-        a_sites: Indices of chain A sites in the retained-column matrix.
-        candidates: Indices of potential partners in the same matrix. Each
-            site's own index is excluded.
-        offset: Start column of the partner chain in the original alignment.
-            Subtract this to obtain a chain-local column index.
-        result: Result object whose partner records and site scores are updated.
-    """
-    columns = result.columns
-    for i in a_sites:
-        partners = candidates[candidates != i]
-        order = np.argsort(-corrected[i, partners], kind="stable")[:result.settings.top_k]
-        chosen = partners[order]
-        site = int(columns[i])
-        result.partners[site] = tuple(
-            DCAPartner(
-                column=int(columns[j]) - offset,
-                reference_position=int(result.reference_positions[columns[j]]),
-                raw_score=float(raw[i, j]),
-                corrected_score=float(corrected[i, j]),
-            )
-            for j in chosen
-        )
-        result.scores[site] = float(corrected[i, chosen].mean())
-
-
-def _score_model(msa, row_indices, result):
-    """Fit the selected rows using the full alignment's reference coordinates.
-
-    Args:
-        msa: Complete encoded alignment with the reference in its first row.
-        row_indices: Original row indices in msa used for this fit.
-        result: Object updated with filter results, partners, and site scores.
-    """
-    settings = result.settings
-    result.row_indices = row_indices
-    rows = msa[row_indices]
-    result.weights = calculate_sequence_weights(rows, settings.identity_threshold)
-    result.columns, result.coverage = _select_dca_columns(rows, msa[0], result.weights, settings)
-
-    columns = result.columns
-    length_a = result.chain_length_a
-    a_sites = np.flatnonzero(columns < length_a)
-    cross_chain = result.scope == "A|B"
-    partners = np.flatnonzero(columns >= length_a) if cross_chain else a_sites
-    required_sites = settings.top_k if cross_chain else settings.top_k + 1
-    if not a_sites.size or len(partners) < required_sites:
-        return
-    min_depth = settings.min_neff_per_column
-    if min_depth is not None and result.neff_per_column < min_depth:
-        return
-
-    fit = _fit_plmc(
-        rows[:, columns], result.weights, plmc_path=settings.plmc_path,
-        lambda_h=settings.lambda_h, lambda_j=settings.lambda_j,
-        max_iterations=settings.max_iterations, num_threads=settings.num_threads,
-    )
-    if fit is None:
-        return
-    raw, result.iterations = fit
-    corrected = _apply_dca_apc(raw)
-    if corrected is not None:
-        _record_top_partners(raw, corrected, a_sites, partners, length_a if cross_chain else 0, result)
-
-
-def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference_positions, settings):
-    """Filter and deduplicate rows, then score intra- or cross-chain couplings.
-
-    Args:
-        encoded_msa: Integer-encoded alignment with the query first and chain A
-            in the leading columns.
-        length_a: Number of leading chain A columns in the original alignment.
-        scope: A for an intra-chain fit or A|B for a verified paired fit.
-        verified_pairs: Boolean mask in input row order for the paired fit.
-            Without row-wise verification, all cross-chain scores are NaN.
-        reference_positions: Chain-local reference positions in input column
-            order, or None to derive them from the query.
-        settings: plmc parameters, depth threshold, and split-half check settings.
+        msa: Integer-encoded alignment with the wild type in row zero.
+        row_indices: Original row indices to include in this fit.
+        length_a: Number of leading alignment columns belonging to chain A.
+        settings: Fit, filtering, and partner selection settings.
+        result: Output object updated with scores indexed by original columns.
+        num_thread: Number of OpenMP threads allocated to plmc.
+        score_substitutions: Whether to calculate substitution scores for an
+            independent chain A alignment.
 
     Returns:
-        A DCAResult with scores, partners, and quality statistics for the
-        original A columns. Scores are NaN when the coordinate map is invalid.
+        A mapping from scored chain A columns to their sets of top partner
+        columns for the split-half check. Empty if the check is disabled or
+        no partner scores are available.
+    """
+    if not len(row_indices):
+        return {}
+    rows = msa[row_indices]
+    weights = calculate_sequence_weights(rows, settings.identity_threshold)
+    columns = _select_dca_columns(rows, msa[0], weights, settings)
+    a_sites = np.flatnonzero(columns < length_a)
+    cross_chain = length_a < msa.shape[1]
+    candidates = np.flatnonzero(columns >= length_a) if cross_chain else a_sites
+    enough_partners = len(candidates) >= settings.top_k + (0 if cross_chain else 1)
+    if not a_sites.size or (not enough_partners and not score_substitutions):
+        return {}
+    if settings.min_neff_per_column is not None and weights.sum() / len(columns) < settings.min_neff_per_column:
+        return {}
+
+    fit_rows = rows[:, columns]
+    wt_query = msa[0, columns] if score_substitutions else None
+
+    fit = _fit_plmc(
+        fit_rows, weights, plmc_path=settings.plmc_path,
+        lambda_h=settings.lambda_h, lambda_j=settings.lambda_j,
+        max_iterations=settings.max_iterations, num_threads=num_thread, wt_query=wt_query,
+    )
+    if fit is None:
+        return {}
+    norms, substitutions = fit
+    if substitutions is not None:
+        result.substitution_scores = np.full((length_a, 20), np.nan)
+        result.substitution_scores[columns] = substitutions
+    if not enough_partners:
+        return {}
+    corrected = _apply_dca_apc(norms)
+    if corrected is None:
+        return {}
+
+    ranked_partners = {}
+    for i in a_sites:
+        partners = candidates[candidates != i]
+        order = np.argsort(-corrected[i, partners], kind="stable")[:settings.top_k]
+        chosen = partners[order]
+        site = int(columns[i])
+        result.scores[site] = float(corrected[i, chosen].mean())
+        if settings.min_half_overlap is not None:
+            ranked_partners[site] = set(columns[chosen])
+    return ranked_partners
+
+
+def _calculate_chain_dca(encoded_msa, length_a, verified_pairs, reference_positions, settings, num_thread):
+    """Fit the full alignment and apply the configured depth and split-half checks.
+
+    Args:
+        encoded_msa: Encoded alignment with the reference query first.
+        length_a: Number of leading chain A columns. A following chain B
+            selects a cross-chain fit.
+        verified_pairs: Boolean row mask marking verified pairs for a
+            cross-chain fit. Unused for independent chain A input.
+        reference_positions: Optional chain-local reference position per column.
+        settings: Fit parameters and quality thresholds.
+        num_thread: Number of OpenMP threads for each plmc fit.
+
+    Returns:
+        Scores mapped to the original chain A columns, including substitution
+        scores when available for an independent chain A fit. Unavailable
+        coupling scores are NaN.
     """
     msa = np.asarray(encoded_msa)
     n_rows, length = msa.shape
     query = msa[0] if n_rows else np.full(length, 20)
-    positions = _reference_map(query, length_a, reference_positions)
-
-    def empty_result():
-        """Initialize one result using the input alignment's reference coordinates.
-
-        Returns:
-            A DCAResult with a NaN score for each original chain A column.
-        """
-        return DCAResult(
-            scope=scope, settings=settings, reference_positions=positions,
-            chain_length_a=length_a, n_input=n_rows,
-            scores=dict.fromkeys(range(length_a), np.nan),
-        )
-
-    result = empty_result()
+    positions = reference_map(query, length_a, reference_positions)
+    result = DCAResult(positions, dict.fromkeys(range(length_a), np.nan))
     if not n_rows or not positions.size:
         return result
     msa = np.minimum(msa, 20).astype(np.uint8, copy=False)
     valid_rows = (msa[:, :length_a] < 20).any(axis=1)
-    if scope == "A|B":
+    cross_chain = length_a < length
+    if cross_chain:
         verified = np.asarray(verified_pairs)
         if verified.shape != (n_rows,) or verified.dtype != bool:
             return result
@@ -443,27 +409,23 @@ def _calculate_chain_dca(encoded_msa, length_a, scope, verified_pairs, reference
     if not valid_rows[0]:
         return result
 
-    # Keep the first representative and original ordering, including the query.
+    # Preserve query row zero and the original order after deduplication.
     indices = np.flatnonzero(valid_rows)
     _, first = np.unique(msa[indices], axis=0, return_index=True)
     indices = indices[np.sort(first)]
-    _score_model(msa, indices, result)
-
-    if settings.min_half_overlap is not None and result.partners:
+    ranked = _score_model(
+        msa, indices, length_a, settings, result, score_substitutions=not cross_chain, num_thread=num_thread,
+    )
+    if ranked:
         shuffled = np.random.default_rng(settings.split_seed).permutation(indices)
-        halves = []
-        for half in np.array_split(shuffled, 2):
-            replicate = empty_result()
-            _score_model(msa, np.sort(half), replicate)
-            halves.append(replicate.partners)
-        for site in result.partners:
-            overlap = np.nan
-            if all(site in half for half in halves):
-                left, right = ({p.column for p in half[site]} for half in halves)
-                overlap = len(left & right) / settings.top_k
-            result.half_overlap[site] = overlap
-            if overlap >= settings.min_half_overlap:
-                continue
+        halves = [np.sort(half) for half in np.array_split(shuffled, 2)]
+        left, right = (_score_model(msa, half, length_a, settings, DCAResult(positions, {}), num_thread=num_thread)
+                       for half in halves)
+        for site in ranked:
+            if site in left and site in right:
+                overlap = len(left[site] & right[site]) / settings.top_k
+                if overlap >= settings.min_half_overlap:
+                    continue
             result.scores[site] = np.nan
     return result
 
@@ -474,8 +436,9 @@ def calculate_intra_chain_dca(
     *,
     reference_positions: np.ndarray | None = None,
     settings: DCASettings = DCASettings(),
+    num_thread: int = 1,
 ) -> DCAResult:
-    """Calculate intra-chain DCA feature E03 from an independent chain A alignment.
+    """Calculate E02 substitution log ratios and E03 from one independent A fit.
 
     Args:
         encoded_msa: Two-dimensional integer-encoded A alignment, query first.
@@ -485,11 +448,12 @@ def calculate_intra_chain_dca(
             discontinuous construct. None numbers the ungapped query.
         settings: Fit and quality settings. Depth and stability checks run only
             when their thresholds are set.
+        num_thread: Number of OpenMP threads for each plmc fit.
 
     Returns:
-        A DCAResult with A-site scores and partners. Each dimensionless score
-        is shared by substitutions at the same site. An invalid explicit
-        reference map yields NaN scores.
+        A DCAResult with substitution-specific E02 values and the E03
+        top-partner summary for each site. An invalid reference map leaves
+        both features unscored.
 
     Raises:
         ValueError: If the specified chain A length differs from the input width.
@@ -497,7 +461,7 @@ def calculate_intra_chain_dca(
     length = encoded_msa.shape[1]
     if chain_length_a is not None and chain_length_a != length:
         raise ValueError("Intra-chain DCA requires an independent A alignment")
-    return _calculate_chain_dca(encoded_msa, length, "A", None, reference_positions, settings)
+    return _calculate_chain_dca(encoded_msa, length, None, reference_positions, settings, num_thread)
 
 
 def calculate_cross_chain_dca(
@@ -507,6 +471,7 @@ def calculate_cross_chain_dca(
     verified_pairs: np.ndarray | None = None,
     reference_positions: np.ndarray | None = None,
     settings: DCASettings = DCASettings(),
+    num_thread: int = 1,
 ) -> DCAResult:
     """Calculate cross-chain DCA feature E04 from a paired A|B alignment.
 
@@ -522,9 +487,10 @@ def calculate_cross_chain_dca(
         reference_positions: Chain-local reference positions for A followed by
             B. None numbers each chain's ungapped query starting at one.
         settings: Fit parameters and depth and split-half stability thresholds.
+        num_thread: Number of OpenMP threads for each plmc fit.
 
     Returns:
-        A DCAResult with A-site scores and B partners. APC uses all retained
+        A DCAResult with A-site scores from B partners. APC uses all retained
         columns before B partners are selected. An invalid reference map, an
         unusable pairing mask, or an unverified query yields NaN scores.
 
@@ -534,5 +500,5 @@ def calculate_cross_chain_dca(
     if not 0 < chain_length_a < encoded_msa.shape[1]:
         raise ValueError("A paired alignment must contain columns for both A and B")
     return _calculate_chain_dca(
-        encoded_msa, chain_length_a, "A|B", verified_pairs, reference_positions, settings,
+        encoded_msa, chain_length_a, verified_pairs, reference_positions, settings, num_thread,
     )

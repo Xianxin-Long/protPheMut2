@@ -2,7 +2,7 @@
 
 from collections import Counter
 import csv
-import json
+from functools import partial
 import logging
 import math
 import os
@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 import platform
 import re
 import shutil
+from statistics import mean
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -25,7 +26,12 @@ _SUBSTITUTION = re.compile(r"[ACDEFGHIKLMNPQRSTVWY][A-Za-z0-9][1-9][0-9]{0,3}[AC
 
 
 def _default_executable():
-    """Use the macOS or Windows installation under tools when available."""
+    """Find the platform-specific FoldX executable.
+
+    Returns:
+        A bundled executable path on macOS or Windows when available, or
+        the command name "foldx" for lookup on PATH.
+    """
     if platform.system() == "Darwin":
         pattern = "foldxMac/foldx_*"
     elif os.name == "nt":
@@ -106,7 +112,14 @@ def _pdb_residue(line):
 
 
 def _inventory(path):
-    """Read the canonical residue identities indexed by PDB address."""
+    """Read the canonical residue identities at all PDB atom addresses.
+
+    Args:
+        path: PDB file to inspect.
+
+    Returns:
+        A set of (residue address, residue identity) pairs from ATOM records.
+    """
     with path.open(encoding="ascii", errors="replace") as stream:
         return {_pdb_residue(line) for line in stream if line.startswith("ATOM  ")}
 
@@ -161,36 +174,30 @@ def _verified_dif(wt, mut, dif):
     return dif if abs(mut - wt - dif) <= tolerance + 1e-12 else None
 
 
-def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None, *,
-          repaired=None, number_of_runs=FOLDX_RUNS):
-    """Read matched model pairs from a FoldX build and score each usable pair.
+def _paired_delta(folder, repaired, substitution, groups, model_names, recheck, number_of_runs):
+    """Average energy differences across the verified mutant and wild-type pairs.
 
     Args:
-        folder: Directory containing model PDB files and score tables.
-        stem: Filename stem of the input PDB used by BuildModel.
-        substitution: FoldX substitution string giving the wild type, chain,
-            residue position, and mutant.
-        binding: Whether to use interaction energies between the two chain
-            groups. Otherwise, use total energies.
-        groups: Tool chain strings for Group1 and Group2, in that order.
-        model_names: Model filenames listed in the BuildModel PdbList.
-        recheck: Optional callback taking the directory and a pair of model
-            filenames. It recomputes wild-type and mutant total energies in
-            that order when the original scores cannot be verified.
-        repaired: Actual BuildModel input PDB. Defaults to the repaired PDB
-            in the branch directory containing the variant folder.
-        number_of_runs: Number of paired models requested from BuildModel.
+        folder: Directory containing the models and FoldX energy tables.
+        repaired: Repaired wild-type PDB used to verify each model.
+        substitution: Single-site substitution in FoldX notation.
+        groups: Two strings of working chain IDs. A nonempty second group
+            selects interaction energy for that pair of groups.
+        model_names: Filenames listed by BuildModel for this substitution.
+        recheck: Callable that recalculates the two stability energies from
+            the model coordinates if the reported energies cannot be verified.
+        number_of_runs: Number of wild-type and mutant pairs required.
 
     Returns:
-        Records in run order. Usable pairs include model filenames, energies,
-        and the source of the difference. An unavailable difference is None.
+        Mean mutant-minus-wild-type energy in kcal/mol, or None if any
+        required pair or score cannot be verified.
     """
+    stem = repaired.stem
     listed = Counter(model_names)
-    chains = set("".join(groups) if binding else groups[0])
-    repaired = repaired if repaired is not None else folder.parent / f"{stem}.pdb"
-    expected = _inventory(repaired) if repaired.is_file() else set()
-    correct_chains = {address[:1] for address, _ in expected} == chains
-    if binding:
+    expected = _inventory(repaired)
+    if {address[:1] for address, _ in expected} != set("".join(groups)):
+        return None
+    if groups[1]:
         # FoldX can write one interaction table per PDB or one table for the batch.
         interaction = {}
         for path in folder.glob("Interaction_*_AC.fxout"):
@@ -200,36 +207,30 @@ def _runs(folder, stem, substitution, binding, groups, model_names, recheck=None
         raw = _scores(folder / f"Raw_{stem}.fxout", "total energy")
         dif = _scores(folder / f"Dif_{stem}.fxout", "total energy")
 
-    runs = []
+    deltas = []
     for run in range(number_of_runs):
         wt, mut = model_pair_names(stem, run)
         if number_of_runs == 1 and f"{stem}_1.pdb" in listed:
             mut = f"{stem}_1.pdb"
             wt = f"WT_{mut}"
-        row = {"run": run, "wt": wt, "mut": mut, "delta": None}
-        runs.append(row)
-        if not correct_chains or listed[wt] != 1 or listed[mut] != 1:
-            continue
+        if listed[wt] != 1 or listed[mut] != 1:
+            return None
         if not (_valid_model(folder / wt, substitution[0], substitution, expected)
                 and _valid_model(folder / mut, substitution[-1], substitution, expected)):
-            continue
+            return None
 
-        if binding:
-            source = "AnalyseComplex"
-            energies = (interaction.get(wt), interaction.get(mut))
-            delta = energies[1] - energies[0] if None not in energies else None
+        if groups[1]:
+            wt_energy, mut_energy = interaction.get(wt), interaction.get(mut)
+            delta = mut_energy - wt_energy if None not in (wt_energy, mut_energy) else None
         else:
-            source = "Dif"
-            energies = (raw.get(wt), raw.get(mut))
-            delta = _verified_dif(*energies, dif.get(mut))
-            if delta is None and recheck is not None:
-                source = "Stability"
-                energies = recheck(folder, (wt, mut))
-                delta = energies[1] - energies[0] if None not in energies else None
-        row.update(wt_energy=energies[0], mut_energy=energies[1], delta=delta)
-        if delta is not None:
-            row["delta_source"] = source
-    return runs
+            delta = _verified_dif(raw.get(wt), raw.get(mut), dif.get(mut))
+            if delta is None:
+                wt_energy, mut_energy = recheck(folder, (wt, mut))
+                delta = mut_energy - wt_energy if None not in (wt_energy, mut_energy) else None
+        if delta is None:
+            return None
+        deltas.append(delta)
+    return mean(deltas) if deltas else None
 
 
 def _relative(path, cwd):
@@ -249,9 +250,10 @@ class FoldX:
     """Run structure repair, paired modeling, and energy calculations with FoldX 5.1.
 
     Attributes:
-        executable: Absolute path to the FoldX executable.
-        metadata: Version, executable path, calculation options and names of
-            the resource files available after repair.
+        executable: Resolved path to the FoldX binary.
+        number_of_runs: Required number of model pairs per substitution.
+        conditions: Command-line options for the shared calculation conditions.
+        build_options: BuildModel options for repeated paired modeling.
     """
 
     def __init__(self, executable: str | Path | None = None, *, number_of_runs: int = FOLDX_RUNS,
@@ -276,36 +278,33 @@ class FoldX:
         with TemporaryDirectory() as cwd:  # FoldX may write resources even on --help.
             probe = subprocess.run([self.executable, "--help"], cwd=cwd, capture_output=True,
                                    text=True, errors="replace", check=True)
-        banner = next((line.strip() for line in probe.stdout.splitlines() if "FoldX 5.1 (c)" in line), None)
-        if banner is None:
+        if "FoldX 5.1 (c)" not in probe.stdout:
             raise ValueError("This protocol requires FoldX 5.1")
         self.number_of_runs = number_of_runs
         self.conditions = [f"--temperature={temperature_kelvin}", f"--pH={pH}",
                            f"--ionStrength={ion_strength}", "--water=-IGNORE",
                            "--pdbWaters=false", "--pdbIons=false"]
         self.build_options = [f"--numberOfRuns={number_of_runs}", "--moveNeighbours=true", "--out-pdb=true"]
-        self.metadata = {"version": "5.1", "version_banner": banner, "executable": str(self.executable),
-                         "conditions": self.conditions, "build_options": self.build_options}
 
     def _command(self, folder, source, cwd, command, options):
-        """Run a FoldX command and save its arguments in the output directory.
+        """Run a FoldX command and log a warning if it exits with an error.
+
+        A nonzero exit can still leave usable paired results.
 
         Args:
-            folder: Directory for raw results and the command record.
-            source: Directory containing input PDB files.
+            folder: Directory for output files.
+            source: Directory containing the input PDB files.
             cwd: Working directory for the FoldX process.
-            command: FoldX command name.
-            options: Additional arguments following the fixed calculation settings.
+            command: FoldX operation name, such as RepairPDB.
+            options: Command-specific arguments appended to the shared settings.
         """
         args = [str(self.executable), f"--command={command}", f"--pdb-dir={_relative(source, cwd)}/",
                 f"--output-dir={_relative(folder, cwd)}/", *self.conditions, *options]
-        (folder / f"{command}.json").write_text(json.dumps({"cwd": str(cwd), "args": args}, indent=2))
-        # A partial batch can contain valid pairs. Read the artifacts it produced.
-        log = folder / f"{command}.log"
-        with log.open("wb") as stream:
-            result = subprocess.run(args, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
+        result = subprocess.run(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                text=True, errors="replace")
         if result.returncode:
-            logging.getLogger(__name__).warning("FoldX %s exited with %d; see %s", command, result.returncode, log)
+            logging.getLogger(__name__).warning("FoldX %s exited with %d: %s", command, result.returncode,
+                                                result.stderr.strip())
 
     def repair(self, folder: Path) -> Path:
         """Repair input.pdb and verify the canonical residue inventory.
@@ -315,6 +314,11 @@ class FoldX:
 
         Returns:
             Path to the verified input_Repair.pdb.
+
+        Raises:
+            FileNotFoundError: An input or expected repaired PDB is missing.
+            ValueError: The repaired residue inventory is empty or differs
+                from that of the input.
         """
         cwd = folder.parent / "foldx_resources"
         if not cwd.exists():
@@ -327,42 +331,41 @@ class FoldX:
             if (source / "molecules").is_dir():
                 shutil.copytree(source / "molecules", cwd / "molecules", copy_function=shutil.copyfile)
         self._command(folder, folder, cwd, "RepairPDB", ["--pdb=input.pdb"])
-        resources = [cwd / "rotabase.txt", *(cwd / "molecules").rglob("*")]
-        self.metadata["resources"] = [path.relative_to(cwd).as_posix() for path in resources if path.is_file()]
         repaired = folder / "input_Repair.pdb"
         residues = _inventory(repaired)
         if not residues or residues != _inventory(folder / "input.pdb"):
             raise ValueError(f"FoldX repair changed the residue inventory in {repaired}")
         return repaired
 
-    def _batch(self, folder, source, command, models, options=()):
+    def _batch(self, folder, source, cwd, command, models, options=()):
         """Write a list of models and run a FoldX command on the batch.
 
         Args:
-            folder: Directory for the model list, command record, and score tables.
+            folder: Directory for the model list and score tables.
             source: Directory containing the listed PDB models.
+            cwd: FoldX working directory for this worker.
             command: FoldX command name.
             models: PDB model filenames to process.
             options: Additional arguments to pass with the model list.
         """
-        cwd = source.parent.parent / "foldx_resources"
         listing = folder / f"{command}_models.txt"
         listing.write_text("\n".join(models) + "\n", encoding="ascii")
         self._command(folder, source, cwd, command, [f"--pdb-list={_relative(listing, cwd)}", *options])
 
-    def _stability(self, folder, names):
+    def _stability(self, folder, names, *, cwd):
         """Recompute total energies on the same coordinates when Raw and Dif disagree.
 
         Args:
             folder: Directory containing the original paired models.
             names: Wild-type and mutant PDB filenames, in that order.
+            cwd: FoldX working directory used to build these models.
 
         Returns:
             Two total energies in input order, with None for an unavailable score.
         """
         out = folder / "stability" / Path(names[1]).stem
         out.mkdir(parents=True, exist_ok=True)
-        self._batch(out, folder, "Stability", names)
+        self._batch(out, folder, cwd, "Stability", names)
         energies = []
         for name in names:
             path = out / f"{Path(name).stem}_0_ST.fxout"
@@ -371,8 +374,8 @@ class FoldX:
             energies.append(_number(fields[1]) if matches else None)
         return energies
 
-    def model(self, folder: Path, repaired: Path, substitution: str, *, binding: bool,
-              groups: tuple[str, str]) -> list[dict]:
+    def model(self, folder: Path, repaired: Path, substitution: str, *,
+              groups: tuple[str, str], cwd: Path | None = None) -> float | None:
         """Build the configured model pairs and score their energy differences.
 
         Args:
@@ -380,30 +383,34 @@ class FoldX:
             repaired: Path to the repaired input PDB.
             substitution: FoldX string containing the wild type, tool chain ID,
                 residue position, and mutant.
-            binding: Whether to score changes in chain-group interaction energy.
-                Otherwise, verify total energy differences.
             groups: Tool chain strings for Group1 and Group2, in that order.
+            cwd: Private worker directory. Omit to reuse the repair directory's resources.
 
         Returns:
-            Records with paired model filenames and scores. A record has a
-            delta of None when the paired difference is unavailable.
+            Mean interaction (two groups) or stability (one group) difference
+            in kcal/mol, or None if any required model pair is unavailable.
 
         Raises:
             FileNotFoundError: BuildModel did not produce the required PdbList file.
+            ValueError: The substitution is not in single-site FoldX notation.
         """
         if _SUBSTITUTION.fullmatch(substitution) is None:
             raise ValueError(f"Invalid FoldX substitution: {substitution}")
         folder.mkdir(parents=True, exist_ok=True)
-        cwd = repaired.parent.parent / "foldx_resources"
+        resources = repaired.parent.parent / "foldx_resources"
+        if cwd is None:
+            cwd = resources
+        elif not cwd.exists():
+            shutil.copytree(resources, cwd)
         mutations = folder / "individual_list.txt"
         mutations.write_text(substitution + ";\n", encoding="ascii")
         self._command(folder, repaired.parent, cwd, "BuildModel",
                       [f"--pdb={repaired.name}", f"--mutant-file={_relative(mutations, cwd)}", *self.build_options])
         listed = (folder / f"PdbList_{repaired.stem}.fxout").read_text().splitlines()
         names = [PureWindowsPath(entry).name for entry in listed]
-        if binding:
+        if groups[1]:
             available = [name for name in names if (folder / name).is_file()]
             if available:
-                self._batch(folder, folder, "AnalyseComplex", available, [f"--analyseComplexChains={','.join(groups)}"])
-        return _runs(folder, repaired.stem, substitution, binding, groups, names, self._stability,
-                     repaired=repaired, number_of_runs=self.number_of_runs)
+                self._batch(folder, folder, cwd, "AnalyseComplex", available, [f"--analyseComplexChains={','.join(groups)}"])
+        return _paired_delta(folder, repaired, substitution, groups, names,
+                             partial(self._stability, cwd=cwd), self.number_of_runs)

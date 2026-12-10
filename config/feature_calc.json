@@ -12,7 +12,6 @@
       "lambda_h": 0.01,
       "lambda_j": 16.0,
       "max_iterations": 0,
-      "num_threads": 1,
       "plmc_path": null,
       "min_neff_per_column": null,
       "min_half_overlap": null,
@@ -22,13 +21,6 @@
   "source_defaults": {
     "evolution": {
       "identity_threshold": 0.8,
-      "alpha": 1.0,
-      "mutual_information": {
-        "min_column_coverage": 0.8,
-        "min_distinct_amino_acids": 2,
-        "min_pair_depth": 100.0,
-        "top_k": 3
-      },
       "dca": {
         "min_column_coverage": 0.8,
         "min_distinct_amino_acids": 2,

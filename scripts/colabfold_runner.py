@@ -1,19 +1,20 @@
-"""Local ColabFold CLI and Python API; exports paired/unpaired A3M and best PDB.
-
-Command-line examples (from the project root)::
-
-    python scripts/colabfold_runner.py data/7MYN/7MYN.fasta results/7MYN
-    python scripts/colabfold_runner.py data/7MYN/7MYN.fasta results/7MYN --msa-only
-    python scripts/colabfold_runner.py --help
-
-Python API::
-
-    from scripts.colabfold_runner import run_colabfold
-    files = run_colabfold("data/SHP2/SHP2.fasta", "results/SHP2", True, name="SHP2_wt")
+"""Export paired and unpaired A3M files and the best PDB with local ColabFold.
 
 The shipped settings match the AlphaFold2 notebook defaults checked on
 2026-11-03. Predictions use the CPU on macOS and CUDA on Linux and Windows
 (WSL). An existing A3M and cached model weights allow offline prediction.
+
+Examples:
+    Run these commands from the project root with a query FASTA file:
+
+        python scripts/colabfold_runner.py query.fasta results/query
+        python scripts/colabfold_runner.py query.fasta results/query --msa-only
+        python scripts/colabfold_runner.py --help
+
+    To choose an output prefix from Python:
+
+        from scripts.colabfold_runner import run_colabfold
+        files = run_colabfold("query.fasta", "results/query", name="query_wt")
 """
 from __future__ import annotations
 
@@ -40,7 +41,6 @@ from src.utils.project_config import load_config
 
 _ENV = _ROOT / "tools" / "localcolabfold" / ".venv"
 _WEIGHTS = _ROOT / "tools" / "localcolabfold" / "weights"
-_NOTEBOOK = "https://github.com/sokrypton/ColabFold/blob/84c27d9cc500489fd9b97545d2325b9d00f251d5/AlphaFold2.ipynb"
 _DEFAULTS = {
     "initial_guess": None, "model_type": "auto",
     "msa_mode": "mmseqs2_uniref_env", "use_templates": False,
@@ -49,7 +49,7 @@ _DEFAULTS = {
     "pair_mode": "unpaired_paired", "pairing_strategy": "greedy",
     "host_url": "https://api.colabfold.com", "zip_results": False,
     "save_single_representations": False, "save_pair_representations": False,
-    "skip_output": [], "jobname_prefix": None, "save_all": False,
+    "jobname_prefix": None, "save_all": False,
     "save_recycles": False, "use_dropout": False, "use_gpu_relax": False,
     "pdb_hit_file": None, "local_pdb_path": None, "use_cluster_profile": True,
     "calc_extra_ptm": False, "use_probs_extra": True,
@@ -64,40 +64,42 @@ def run_colabfold(input_path: str | Path, output_path: str | Path,
                  name: str | None = None) -> list[dict[str, str | None]]:
     """Generate or reuse an MSA and optionally predict the structure locally.
 
+    ColabFold runs in a separate worker process with its own JAX and HTTP
+    settings. Model parameters and HTTP timeouts come from config/prep.json.
+    The worker uses ColabFold's serializer to write a complete query and
+    chain metadata for each MSA category. All unpaired rows share one file.
+    A category without homologs contains only the query.
+
     Args:
-        input_path: FASTA (.fasta/.fa/.faa), sequence CSV/TSV, or an existing A3M.
-            CSV/TSV must have id and sequence columns. Use ':' between chains.
-            A FASTA with exactly two records is combined in memory into one
-            query with ':' between the sequences, in their original order.
-            No converted FASTA or CSV input file is written.
-        output_path: Output DIRECTORY. Writes <query>_paired.a3m and
-            <query>_unpaired.a3m, plus <query>.pdb for the best-ranked model
-            when requested. Same-name MSA files are replaced.
-            MSA-only leaves an existing PDB intact.
-        predict_structure: False generates MSA only and does not require a GPU.
-            True runs the configured models in a temporary directory, then
-            exports the top-ranked PDB.
-        name: Optional output prefix. A single query produces <name>_paired.a3m,
-            <name>_unpaired.a3m and optional <name>.pdb.
-            Multiple queries use <name>_<query> as their prefix.
-            Invalid filename characters become underscores. None keeps the
-            FASTA filename stem (not its headers), or CSV/TSV/A3M query names.
-            FASTA files with more than two records remain separate queries,
-            named <filename>_1, <filename>_2, etc.
-            Previous three-argument calls remain supported.
+        input_path: Query FASTA (.fasta, .fa, or .faa), CSV/TSV with id and
+            sequence columns, or an existing A3M. In a table, separate chains
+            with ':'. Exactly two FASTA records form one complex in input
+            order, joined in memory. An existing A3M skips the remote search.
+        output_path: Directory for <query>_paired.a3m, <query>_unpaired.a3m,
+            and optionally <query>.pdb. Existing alignment files are replaced.
+        predict_structure: If True, run the configured models in a temporary
+            directory and export the top-ranked PDB. False generates only
+            alignments, requires no GPU, and leaves any existing PDB in place.
+        name: Optional filename prefix. A single query uses this name and
+            multiple queries use <name>_<query>. Unsupported characters become
+            underscores. By default, FASTA and A3M inputs use the filename
+            stem, and tables use the id column. FASTA inputs with more than two
+            records use <stem>_1, <stem>_2, and so on.
 
     Returns:
-        One dictionary per query: name, paired_a3m and unpaired_a3m as absolute
-        file paths, and pdb (None for MSA-only; no new structure was generated).
-        Each category is saved as ONE file with ColabFold's official serializer.
-        The complete unpaired category is kept together; no numbered per-chain
-        files are created. Both files have a complete query and chain metadata.
-        A category without homologs is represented by its query-only baseline.
-        An A3M input is reused through ColabFold's own parser, without a web call.
+        A list in input order. Each dictionary contains the query name under
+        'name', absolute alignment paths under 'paired_a3m' and 'unpaired_a3m',
+        and an absolute path or None under 'pdb'.
 
-    Numeric model settings and HTTP timeouts come from config/prep.json.
-    Local paths, network timeouts and output-file selection are local adaptations.
-    The worker runs separately, so it does not change the caller's JAX/network state.
+    Raises:
+        TypeError: If predict_structure is not a bool or name is neither a
+            string nor None.
+        FileNotFoundError: If the input path does not exist.
+        ValueError: If the input format, query data, or output names are
+            invalid, or output_path points to a file.
+        RuntimeError: If the local ColabFold Python environment is missing on
+            a non-Windows platform.
+        subprocess.CalledProcessError: If the worker exits with an error.
     """
     if not isinstance(predict_structure, bool):
         raise TypeError("predict_structure must be True or False")
@@ -141,6 +143,14 @@ def run_colabfold(input_path: str | Path, output_path: str | Path,
 
 
 def _wsl_path(value):
+    """Convert Windows drive paths to their WSL mount paths.
+
+    Args:
+        value: Command-line argument that may contain a Windows path.
+
+    Returns:
+        The argument with forward slashes and any drive rooted under /mnt.
+    """
     match = re.match(r"^([A-Za-z]):[\\/](.*)$", value)
     if match:
         return "/mnt/" + match[1].lower() + "/" + match[2].replace("\\", "/")
@@ -148,6 +158,18 @@ def _wsl_path(value):
 
 
 def _safe_name(name):
+    """Normalize a query name for use in output filenames.
+
+    Args:
+        name: Proposed query name or output prefix.
+
+    Returns:
+        A filename component with unsupported characters replaced by underscores.
+        Long names are shortened and given a hash suffix.
+
+    Raises:
+        ValueError: If the normalized name is empty, '.' or '..'.
+    """
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", name.strip())
     if not name or name in (".", ".."):
         raise ValueError("Query names must be nonempty filenames")
@@ -157,6 +179,18 @@ def _safe_name(name):
 
 
 def _name_queries(records, prefix):
+    """Assign output names and check for case-insensitive filename collisions.
+
+    Args:
+        records: Sequence of (query name, sequence, existing A3M) tuples.
+        prefix: Optional name for a single query or prefix for multiple queries.
+
+    Returns:
+        Query tuples in input order with their assigned output names.
+
+    Raises:
+        ValueError: If the prefix is invalid or two output filenames overlap.
+    """
     prefix = _safe_name(prefix) if prefix is not None else None
     renamed, seen = [], set()
     for query, sequence, msa in records:
@@ -174,7 +208,20 @@ def _name_queries(records, prefix):
 
 
 def _read_queries(path):
-    """Return (safe query name, sequence, optional existing A3M) records."""
+    """Parse query records and assign filename-safe names.
+
+    Args:
+        path: FASTA, sequence CSV/TSV, or A3M input file.
+
+    Returns:
+        A list of (name, sequence, A3M path) tuples. Sequence inputs have a
+        None path. An existing A3M has a None sequence. Exactly two FASTA
+        records form a single query with colon-separated chains.
+
+    Raises:
+        ValueError: If the format is unsupported, the input contains no valid
+            queries, a record is malformed, or query names collide.
+    """
     is_fasta = path.suffix.lower() in (".fasta", ".fa", ".faa")
     if path.suffix.lower() == ".a3m":
         _check_a3m(path)
@@ -227,6 +274,15 @@ def _read_queries(path):
 
 
 def _check_a3m(path):
+    """Validate the sequence in the first A3M record.
+
+    Args:
+        path: Alignment file whose first record contains the query.
+
+    Raises:
+        ValueError: If the query is empty or contains characters other than
+            ASCII letters and gap markers.
+    """
     sequence, started = [], False
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
@@ -241,6 +297,15 @@ def _check_a3m(path):
 
 
 def _configure_runtime(predict_structure, http):
+    """Configure the ColabFold worker's JAX backend and HTTP requests.
+
+    Args:
+        predict_structure: Whether the worker will predict structures.
+        http: Settings with connection and read timeouts in seconds.
+
+    Raises:
+        RuntimeError: If prediction requires CUDA and JAX selects another backend.
+    """
     use_cuda = predict_structure and sys.platform != "darwin"
     os.environ["JAX_PLATFORMS"] = "cuda,cpu" if use_cuda else "cpu"
     if predict_structure and not use_cuda:
@@ -259,6 +324,16 @@ def _configure_runtime(predict_structure, http):
     timeout = (http["connect_timeout_seconds"], http["read_timeout_seconds"])
 
     def request_with_timeout(self, method, url, **kwargs):
+        """Send an HTTP request using the worker's configured timeouts.
+
+        Args:
+            method: HTTP method to send.
+            url: Request URL.
+            **kwargs: Additional request options. The worker overrides timeout.
+
+        Returns:
+            The response from the original session request.
+        """
         kwargs["timeout"] = timeout
         return original_request(self, method, url, **kwargs)
 
@@ -272,6 +347,11 @@ def _configure_runtime(predict_structure, http):
 
 @contextmanager
 def _server_lock():
+    """Serialize ColabFold runs that share the project's MSA server lock.
+
+    Yields:
+        None while the current process holds the exclusive file lock.
+    """
     import fcntl
     lock = _ROOT / "tmp" / "msa-server.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -284,6 +364,12 @@ def _server_lock():
 
 
 def _copy_atomic(source, destination):
+    """Copy a file into place atomically, creating its parent directory as needed.
+
+    Args:
+        source: File whose contents will be copied.
+        destination: Final path for the copy.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".colabfold-", suffix=".tmp", dir=destination.parent)
     os.close(descriptor)
@@ -296,7 +382,14 @@ def _copy_atomic(source, destination):
 
 
 def _write_msa_categories(result, work, name):
-    """Save whole paired/unpaired categories using only ColabFold serialization."""
+    """Serialize each complete MSA category to a separate A3M file.
+
+    Args:
+        result: ColabFold's unpaired and paired alignments, unique chain
+            sequences, chain cardinalities, and template data.
+        work: Directory for the paired and unpaired files.
+        name: Query name used as the prefix for both output files.
+    """
     from colabfold.input import msa_to_str
     unpaired, paired, sequences, cardinality, _ = result
     query_only = [f">{101 + index}\n{sequence}\n"
@@ -312,17 +405,42 @@ def _write_msa_categories(result, work, name):
         text = msa_to_str(unpaired_rows, paired_rows, sequences, cardinality)
         target = work / f"{name}_{category}.a3m"
         target.write_bytes(text.encode("utf-8"))
-        _check_a3m(target)
 
 
 @contextmanager
 def _capture_msa_categories(work, name):
-    """Capture upstream categories without classifying or slicing alignment rows."""
+    """Capture whole alignment categories from ColabFold's MSA providers.
+
+    Args:
+        work: Directory for the captured A3M files.
+        name: Query name used in the output filenames.
+
+    Yields:
+        None while the wrappers are installed. The original providers are
+        restored when the context exits.
+    """
     import colabfold.batch as batch
     originals = {}
 
     def capture(provider):
+        """Wrap a ColabFold provider to save the MSA categories it returns.
+
+        Args:
+            provider: ColabFold function that produces the MSA and template data.
+
+        Returns:
+            A wrapper with the same calling convention and result.
+        """
         def wrapped(*args, **kwargs):
+            """Save this query's alignment files and return the provider result.
+
+            Args:
+                *args: Positional arguments for the provider.
+                **kwargs: Keyword arguments for the provider.
+
+            Returns:
+                The provider's original MSA and template data.
+            """
             result = provider(*args, **kwargs)
             _write_msa_categories(result, work, name)
             return result
@@ -339,7 +457,19 @@ def _capture_msa_categories(work, name):
 
 
 def _best_prediction(work, name, result, options):
-    """Verify ranked output for this query, allowing an explicitly lowered early-stop score."""
+    """Find the best model after checking that the ranked outputs are complete.
+
+    Args:
+        work: Directory containing the query's PDB files and completion marker.
+        name: Query name used in output filenames.
+        result: ColabFold result dictionary containing the model rankings.
+        options: Model and seed counts, early-stop score, and relaxation count.
+
+    Returns:
+        Path to the best relaxed PDB if relaxation was requested, otherwise
+        the best unrelaxed PDB. Returns None for missing or inconsistent
+        output. A partial ranking is accepted when stop_at_score is below 100.
+    """
     ranks = result["rank"][0] if result["rank"] else []
     expected = options["num_models"] * options["num_seeds"]
     if not 0 < len(ranks) <= expected or len(set(ranks)) != len(ranks):
@@ -358,6 +488,24 @@ def _best_prediction(work, name, result, options):
 
 
 def _run_local(source, output, predict_structure, name=None):
+    """Run ColabFold in the worker and export the requested files for each query.
+
+    Args:
+        source: Query input file in FASTA, CSV, TSV, or A3M format.
+        output: Directory for the exported alignments and predicted structures.
+        predict_structure: Whether to export the best-ranked PDB for each query.
+        name: Optional output name for one query or prefix for multiple queries.
+
+    Returns:
+        One dictionary per query with its name, paired and unpaired A3M
+        filenames, and a PDB filename or None for an MSA-only run.
+
+    Raises:
+        ValueError: If the input, output names, model settings, or A3M query
+            sequences are invalid.
+        RuntimeError: If the runtime is incompatible or a run fails to produce
+            its required files.
+    """
     from importlib.metadata import version
     records = _name_queries(_read_queries(source), name)
     if version("colabfold") != "1.6.3":
@@ -386,7 +534,7 @@ def _run_local(source, output, predict_structure, name=None):
                 queries = [(name, chains if is_complex else chains[0], None, None)]
             options = {**_DEFAULTS, **settings["colabfold"]}
             options["model_order"] = list(options["model_order"])
-            options["skip_output"] = []
+            options["skip_output"] = ["plots", "pae_json"]
             options["model_type"] = set_model_type(is_complex, "auto")
             if predict_structure:
                 model_order = options["model_order"]
@@ -429,7 +577,18 @@ def _run_local(source, output, predict_structure, name=None):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the command-line interface; importing this module does not run it."""
+    """Run ColabFold from the command line and print the exported file paths.
+
+    Args:
+        argv: Arguments after the program name. None uses the process arguments.
+
+    Returns:
+        Zero after all query results have been printed.
+
+    Raises:
+        SystemExit: If help is requested, arguments are invalid, the run
+            fails, or the user interrupts it.
+    """
     parser = argparse.ArgumentParser(
         description="Generate paired/unpaired A3M files and predict the best PDB with local ColabFold.",
         epilog=(

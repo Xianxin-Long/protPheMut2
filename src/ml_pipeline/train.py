@@ -27,12 +27,33 @@ from .data import calibration_seed, calibration_split
 
 
 def _source_defaults(settings: dict | None) -> dict:
-    """Use the caller's ML settings or the project defaults for standalone calls."""
+    """Resolve the default settings used by the training routines.
+
+    Args:
+        settings: Settings supplied by the caller, or None to load the project
+            configuration.
+
+    Returns:
+        The supplied dictionary or the source_defaults section of the ML config.
+    """
     return load_config("ml")["source_defaults"] if settings is None else settings
 
 
 def resolve_feature_groups(n_columns, feature_groups):
-    """Return one logical feature name per numeric input column."""
+    """Resolve one logical feature name per numeric input column.
+
+    Args:
+        n_columns: Number of columns in the feature matrix.
+        feature_groups: Group names in column order. None assigns each column
+            its own group.
+
+    Returns:
+        A tuple of group names aligned with the input columns.
+
+    Raises:
+        ValueError: If there are no columns or the supplied groups do not
+            provide one nonempty name per column.
+    """
     if n_columns < 1:
         raise ValueError("RFE requires at least one feature column.")
     if feature_groups is None:
@@ -58,22 +79,47 @@ class GroupedRFE(SelectorMixin, base.BaseEstimator):
     columns. Sum squared coefficients across classes and average across the
     encoded columns of a group. Remove the group with the lowest score, using
     input group order to break ties. The returned columns keep their original
-    values and order. `selected_groups_` lists the retained group names.
-    `ranking_` gives each encoded column its group's rank (1 for retained
-    groups, the largest rank for constant groups).
+    values and order.
+
+    Attributes:
+        selected_groups_: Names of the groups retained after fitting.
+        support_: Boolean mask selecting the retained input columns.
+        ranking_: Group rank for each encoded column. Retained groups rank
+            first and constant groups receive the largest rank.
     """
 
     def __init__(
         self, n_groups_to_select: int, feature_groups: tuple[str, ...], *,
         C: float = 1.0, max_iter: int = 2000,
     ):
+        """Configure group selection and the logistic regression used for ranking.
+
+        Args:
+            n_groups_to_select: Target number of varying feature groups to retain.
+            feature_groups: Group name for each encoded column in input order.
+            C: Inverse regularization strength of the ranking model.
+            max_iter: Maximum solver iterations per ranking fit.
+        """
         self.C = C
         self.max_iter = max_iter
         self.n_groups_to_select = n_groups_to_select
         self.feature_groups = feature_groups
 
     def fit(self, X, y):
-        """Learn a group mask from this fitting subset's features and labels."""
+        """Learn a group mask from this fitting subset's features and labels.
+
+        Args:
+            X: Imputed training matrix with one column per feature-group entry.
+            y: Class label for each training row.
+
+        Returns:
+            This selector with its selected groups, column mask, and ranks.
+
+        Raises:
+            ValueError: If the target group count or group names are invalid,
+                no group varies, or the labels do not represent at least two
+                classes.
+        """
         if (isinstance(self.n_groups_to_select, bool)
                 or not isinstance(self.n_groups_to_select, Integral)
                 or self.n_groups_to_select < 1):
@@ -111,12 +157,31 @@ class GroupedRFE(SelectorMixin, base.BaseEstimator):
         return self
 
     def _get_support_mask(self):
+        """Return the mask learned during feature elimination.
+
+        Returns:
+            A boolean array with one entry per input column. True marks a
+            column whose group was retained.
+
+        Raises:
+            NotFittedError: If the selector has not been fitted.
+        """
         check_is_fitted(self, "support_")
         return self.support_
 
 
 def _make_pipeline(estimator, selector: GroupedRFE, *, standardize: bool = False):
-    """Fit imputation and grouped RFE locally, then scale retained columns if needed."""
+    """Build a pipeline for fold-local imputation and grouped feature selection.
+
+    Args:
+        estimator: Classifier to fit on the retained columns.
+        selector: Grouped feature selector to fit after median imputation.
+        standardize: Whether to scale the retained columns before classification.
+
+    Returns:
+        An unfitted scikit-learn pipeline containing the preprocessing steps
+        and classifier in fitting order.
+    """
     steps = [
         ("simpleimputer", impute.SimpleImputer(strategy="median", keep_empty_features=True)),
         ("rfe", selector),
@@ -128,7 +193,13 @@ def _make_pipeline(estimator, selector: GroupedRFE, *, standardize: bool = False
 
 
 class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
-    """Fit an RBF-SVM with fit-local stratified sigmoid calibration."""
+    """Fit an RBF-SVM with fit-local stratified sigmoid calibration.
+
+    Attributes:
+        calibrator_: Fitted classifier that converts SVM scores to probabilities.
+        classes_: Class labels in the order of the probability columns.
+        selected_groups_: Feature groups retained by the full-data SVM fit.
+    """
 
     __metadata_request__fit = {"fold_membership": True}
 
@@ -220,6 +291,9 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
 
         Returns:
             An array containing one class label per input row.
+
+        Raises:
+            NotFittedError: If the calibrator has not been fitted.
         """
         probabilities = self.predict_proba(X)
         return self.classes_[np.argmax(probabilities, axis=1)]
@@ -248,7 +322,8 @@ def _select_best_trial(
         The selected trial, including the hyperparameters for the final fit.
 
     Raises:
-        ValueError: If the study contains no completed trials.
+        ValueError: If the tolerance is negative or nonfinite, or the study
+            contains no completed trials.
     """
     if not np.isfinite(tolerance) or tolerance < 0:
         raise ValueError("loss_tie_tolerance must be finite and nonnegative.")
@@ -342,6 +417,11 @@ def _tune_and_refit(
 
     Returns:
         A model fitted on the full training set with the selected parameters.
+
+    Raises:
+        ValueError: If the training matrix and labels do not align, feature
+            groups or candidate counts are invalid, the supplied folds do not
+            partition the rows, or no trial completes.
     """
     X_train, y_train = np.asarray(X_train), np.asarray(y_train)
     if X_train.ndim != 2 or y_train.shape != (len(X_train),):
@@ -450,10 +530,11 @@ def train_elastic_net(
         Args:
             params: Regularization parameters for logistic regression.
             fold: Fold number supplied by the tuning routine and unused here.
+            selector: Grouped feature selector to fit before standardization.
 
         Returns:
-            An unfitted pipeline with median imputation, scaling, and logistic
-            regression.
+            An unfitted pipeline with median imputation, group selection,
+            standardization, and logistic regression.
         """
         del fold
         # sklearn < 1.8 also requires an explicit Elastic Net penalty.
@@ -521,6 +602,8 @@ def train_rbf_svm(
         Args:
             params: Regularization and RBF kernel settings for the SVM.
             fold: One-based CV fold number or zero for the full training set.
+            selector: Selector supplying the group IDs and target group count
+                used in each calibration fit.
 
         Returns:
             A fresh calibrated classifier with the candidate hyperparameters.
@@ -591,9 +674,10 @@ def train_extra_trees(
         Args:
             params: Tree structure settings for ExtraTreesClassifier.
             fold: Fold number supplied by the tuning routine and unused here.
+            selector: Grouped feature selector applied after median imputation.
 
         Returns:
-            An unfitted pipeline with median imputation and an Extra Trees classifier.
+            An unfitted imputation, group selection, and Extra Trees pipeline.
         """
         del fold
         return _make_pipeline(ensemble.ExtraTreesClassifier(
@@ -671,9 +755,10 @@ def train_xgboost(
         Args:
             params: Candidate hyperparameters for XGBClassifier.
             fold: Fold number supplied by the tuning routine and unused here.
+            selector: Grouped feature selector applied after median imputation.
 
         Returns:
-            An unfitted pipeline with median imputation and an XGBoost classifier.
+            An unfitted imputation, group selection, and XGBoost pipeline.
         """
         del fold
         objective_params = {"objective": "binary:logistic"}

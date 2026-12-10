@@ -7,12 +7,13 @@ Mutation positions are one-based, while alignment slices are zero-based.
 
 import dataclasses
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 from src.utils import direct_coupling_analysis as dca
-from src.utils import entropy, log_likelihood_ratio
+from src.utils import iqtree
 from src.utils.mutations import MutationInput, read_mutations
 
 
@@ -57,6 +58,7 @@ class EncodedMSA:
             Zero identifies the target A, including a directly supplied A MSA.
         aligned_query: Original query letters, including gaps. These preserve
             the identity of ambiguous residues that share integer code 21.
+        headers: Original row identifiers in alignment order.
     """
 
     encoded_msa: np.ndarray
@@ -65,6 +67,7 @@ class EncodedMSA:
     source: MSASource = "unverified"
     source_chain_index: int = 0
     aligned_query: str | None = None
+    headers: tuple[str, ...] | None = None
 
     def has_independent_a(self) -> bool:
         """Check the original search and chain identity for single-chain features.
@@ -132,6 +135,18 @@ class MSAEncoder:
 
         Without metadata, an independent or unpaired search uses the aligned
         query width as a single chain.
+
+        Args:
+            path: A3M alignment file with the query in its first record.
+            source: Search or export category declared by the caller.
+
+        Returns:
+            An encoder with insertions removed and chain slices in alignment
+            column order.
+
+        Raises:
+            ValueError: If chain metadata is malformed or is absent for a
+                paired or unverified alignment.
         """
         records = []
         header = None
@@ -258,7 +273,8 @@ class MSAEncoder:
             alphabetical order, gaps use 20, and unknown residues use 21.
 
         Raises:
-            ValueError: If the aligned sequences have different lengths.
+            ValueError: If the aligned sequences differ in length or their
+                width disagrees with the total width of the chain slices.
         """
         rows = [[_RESIDUE_CODES.get(aa, 21) for aa in seq] for _, seq in self.records]
         width = sum(end - start for start, end in self.chain_slices)
@@ -269,6 +285,7 @@ class MSAEncoder:
             source=self.source,
             source_chain_index=self.source_chain_index,
             aligned_query=self.records[0][1] if self.records else None,
+            headers=tuple(header for header, _ in self.records),
         )
 
 
@@ -358,13 +375,13 @@ class PairedConstruct:
         )
 
 
-def _mutation_columns(msa: EncodedMSA, model: dca.DCAResult) -> dict[tuple[int, str], int]:
+def _mutation_columns(msa: EncodedMSA, positions: np.ndarray) -> dict[tuple[int, str], int]:
     """Map mutation sites in the full reference to chain A alignment columns.
 
     Args:
         msa: Encoded alignment with the query in the first row and chain A
             in the leading columns.
-        model: DCA result containing the width and reference positions of chain A.
+        positions: Full-reference positions in original alignment-column order.
 
     Returns:
         Zero-based column indices keyed by (full-reference position, query
@@ -372,16 +389,27 @@ def _mutation_columns(msa: EncodedMSA, model: dca.DCAResult) -> dict[tuple[int, 
     """
     if not len(msa.encoded_msa):
         return {}
-    query_a = msa.encoded_msa[0, :model.chain_length_a]
+    query_a = msa.encoded_msa[0, :msa.chain_slices[0][1]]
     return {
         (position, _AMINO_ACIDS[code]): column
-        for column, (position, code) in enumerate(zip(model.reference_positions, query_a))
+        for column, (position, code) in enumerate(zip(positions, query_a))
         if code < 20
     }
 
 
 class EvolEncoder:
-    """Adds E01-E04 to mutation records and retains both DCA results for QC."""
+    """Calculate E01-E04 from the target and paired alignments.
+
+    Attributes:
+        mutations: Mutation records that receive E01-E04 in input order.
+        msa: Independent target alignment used for E01-E03, if available.
+        is_complex: Whether the paired E04 calculation is enabled.
+        paired_msa: Target-partner alignment for E04, if available.
+        paired_construct: Registered query sequences and partner interval.
+        verified_pairs: Optional verification mask in paired alignment row order.
+        num_thread: Number of threads per IQ-TREE or plmc fit.
+        dca_settings: Parameters for intrachain and cross-chain DCA fits.
+    """
 
     def __init__(
         self,
@@ -392,6 +420,7 @@ class EvolEncoder:
         paired_msa: EncodedMSA | None = None,
         paired_construct: PairedConstruct | None = None,
         verified_pairs: np.ndarray | None = None,
+        num_thread: int = 1,
         dca_settings: dca.DCASettings = dca.DCASettings(),
         alpha: float = 1.0,
     ) -> None:
@@ -408,11 +437,13 @@ class EvolEncoder:
                 Omit when no construct is available; E04 will be missing.
             verified_pairs: Boolean mask in paired_msa row order, including the
                 query. True identifies a row verified upstream for both chains.
+            num_thread: Number of threads per IQ-TREE or plmc fit.
             dca_settings: Fit and quality settings for the two independent models.
-            alpha: Total amino acid pseudocount for the E02 substitution score.
+            alpha: Legacy keyword accepted for callers using the former frequency score.
 
         Raises:
-            ValueError: If both msa and paired_msa supply a paired alignment.
+            ValueError: If both msa and paired_msa supply a paired alignment
+                or a mutation file row is malformed.
         """
         self.read_mutations(path)
         if msa is not None and msa.source == "paired" and msa.has_chain_layout(2):
@@ -424,10 +455,8 @@ class EvolEncoder:
         self.paired_msa = paired_msa
         self.paired_construct = paired_construct
         self.verified_pairs = verified_pairs
+        self.num_thread = num_thread
         self.dca_settings = dca_settings
-        self.alpha = alpha
-        self.intra_dca: dca.DCAResult | None = None
-        self.cross_dca: dca.DCAResult | None = None
 
     @classmethod
     def from_a3m(
@@ -442,6 +471,7 @@ class EvolEncoder:
         reference_positions: Sequence[int] | None = None,
         paired_construct: PairedConstruct | None = None,
         verified_pairs: Sequence[bool] | None = None,
+        num_thread: int = 1,
         dca_settings: dca.DCASettings = dca.DCASettings(),
         alpha: float = 1.0,
     ) -> "EvolEncoder":
@@ -460,11 +490,17 @@ class EvolEncoder:
             paired_construct: Expected query sequences and partner interval.
             verified_pairs: Upstream verification mask in original paired A3M
                 row order, including the query.
+            num_thread: Number of threads per IQ-TREE or plmc fit.
             dca_settings: Sequence weighting, fit, and quality parameters.
-            alpha: Total pseudocount for substitution scores.
+            alpha: Legacy keyword. Potts substitution scores use the DCA settings.
 
         Returns:
             An encoder ready for encode() with both alignments in input order.
+
+        Raises:
+            ValueError: If a mutation row or alignment is malformed, or a
+                supplied target query or coordinate map disagrees with the
+                expected target sequence.
         """
         target = MSAEncoder.from_a3m(target_a3m, source=target_source)
         # Chain selection may discard all rows if an unpaired search has no
@@ -499,65 +535,93 @@ class EvolEncoder:
             path, target.encode_msa(reference_positions=positions), paired is not None,
             paired_msa=paired, paired_construct=paired_construct,
             verified_pairs=None if verified_pairs is None else np.asarray(verified_pairs),
-            dca_settings=dca_settings, alpha=alpha,
+            num_thread=num_thread, dca_settings=dca_settings, alpha=alpha,
         )
 
     def read_mutations(self, path: MutationInput) -> None:
-        """Read a mutation file or copy the supplied records for this encoder."""
+        """Replace the mutation records used for evolutionary scoring.
+
+        Args:
+            path: Two-column mutation file or parsed records in query coordinates.
+
+        Raises:
+            ValueError: If a file row has invalid fields or a malformed substitution.
+        """
         self.mutations = read_mutations(path)
 
-    def encode(self) -> None:
-        """Write A entropy, substitution log ratio, intra-A DCA and A|B DCA.
+    def _intra_scores(self) -> tuple[dca.DCAResult | None, dict[tuple[int, str], int]]:
+        """Compute the target chain's intrachain coupling and substitution scores.
 
-        Each model is fitted once per alignment. A mutation is looked up by
-        its one-based reference position and WT residue in each query. Missing
-        alignments, unmapped sites and failed DCA scores give NaN.
+        Returns:
+            The DCA result and a mapping from (reference position, query
+            residue) to zero-based alignment column. Without an independent
+            target alignment, returns None and an empty mapping.
         """
-        a_columns = {}
-        self.intra_dca = None
-        if self.msa is not None and self.msa.has_independent_a():
-            a = self.msa.encoded_msa
-            self.intra_dca = dca.calculate_intra_chain_dca(
-                a,
-                reference_positions=self.msa.reference_positions,
-                settings=self.dca_settings,
-            )
-            a_columns = _mutation_columns(self.msa, self.intra_dca)
-            if a_columns:
-                # Reuse the A weights when DCA kept all rows. E01/E02 retain
-                # their original weighting if DCA collapsed duplicate rows.
-                weights = self.intra_dca.weights
-                if len(weights) != len(a):
-                    weights = entropy.calculate_sequence_weights(a, self.dca_settings.identity_threshold)
-                site_entropies, counts = entropy.calculate_site_entropy(a, weights=weights)
+        msa = self.msa
+        if msa is None or not msa.has_independent_a():
+            return None, {}
+        intra = dca.calculate_intra_chain_dca(
+            msa.encoded_msa, reference_positions=msa.reference_positions, settings=self.dca_settings,
+            num_thread=self.num_thread,
+        )
+        return intra, _mutation_columns(msa, intra.reference_positions)
 
-        cross_scores = {}
-        self.cross_dca = None
-        paired = None
-        if (self.is_complex and self.paired_msa is not None
-                and self.paired_msa.source == "paired" and self.paired_construct is not None):
-            paired = self.paired_construct.prepare(self.paired_msa)
-        if paired is not None:
-            self.cross_dca = dca.calculate_cross_chain_dca(
-                paired.encoded_msa, paired.chain_slices[0][1],
-                verified_pairs=self.verified_pairs,
-                reference_positions=paired.reference_positions,
-                settings=self.dca_settings,
-            )
-            cross_scores = {
-                site: self.cross_dca.scores[col]
-                for site, col in _mutation_columns(paired, self.cross_dca).items()
-            }
+    def _rate_scores(self) -> dict[tuple[int, str], float]:
+        """Estimate target-chain site rates with IQ-TREE.
+
+        Returns:
+            Rates keyed by (reference position, query residue), with NaN for
+            unscored columns. Returns an empty mapping if the independent
+            target alignment has no mappable sites or is unavailable.
+        """
+        msa = self.msa
+        if msa is None or not msa.has_independent_a() or not len(msa.encoded_msa):
+            return {}
+        a = msa.encoded_msa
+        positions = dca.reference_map(a[0], a.shape[1], msa.reference_positions)
+        columns = _mutation_columns(msa, positions)
+        if not columns:
+            return {}
+        scores = iqtree.calculate_site_rates(a, num_threads=self.num_thread)
+        return {site: float(scores[col]) for site, col in columns.items()}
+
+    def _cross_scores(self) -> dict[tuple[int, str], float]:
+        """Compute target-to-partner coupling scores from the paired alignment.
+
+        Returns:
+            Coupling scores keyed by (target reference position, query residue).
+            Returns an empty mapping if the paired input or its construct is
+            unavailable or cannot be matched.
+        """
+        if (not self.is_complex or self.paired_msa is None
+                or self.paired_msa.source != "paired" or self.paired_construct is None):
+            return {}
+        paired = self.paired_construct.prepare(self.paired_msa)
+        if paired is None:
+            return {}
+        cross = dca.calculate_cross_chain_dca(
+            paired.encoded_msa, paired.chain_slices[0][1], verified_pairs=self.verified_pairs,
+            reference_positions=paired.reference_positions, settings=self.dca_settings,
+            num_thread=self.num_thread,
+        )
+        columns = _mutation_columns(paired, cross.reference_positions)
+        return {site: cross.scores[col] for site, col in columns.items()}
+
+    def encode(self) -> None:
+        """Compute E01 before the shared E02/E03 fit. Paired E04 can run concurrently."""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rate_task = pool.submit(self._rate_scores)
+            cross_task = pool.submit(self._cross_scores)
+            rates = rate_task.result()
+            intra, a_columns = pool.submit(self._intra_scores).result()
+            cross_scores = cross_task.result()
 
         for record in self.mutations:
-            site = (record["position"], record["wt"])
+            site = record["position"], record["wt"]
             col = a_columns.get(site)
-            if col is None:
-                record["E01"] = record["E02"] = record["E03"] = np.nan
-            else:
-                record["E01"] = float(site_entropies[col])
-                record["E02"] = log_likelihood_ratio.calculate_substitution_score(
-                    counts, col + 1, record["wt"], record["mut"], alpha=self.alpha,
-                )
-                record["E03"] = self.intra_dca.scores[col]
+            code = _RESIDUE_CODES.get(record["mut"], 20)
+            record["E01"] = rates.get(site, np.nan)
+            record["E02"] = (float(intra.substitution_scores[col, code])
+                             if col is not None and intra.substitution_scores is not None and code < 20 else np.nan)
+            record["E03"] = intra.scores[col] if col is not None else np.nan
             record["E04"] = cross_scores.get(site, np.nan)

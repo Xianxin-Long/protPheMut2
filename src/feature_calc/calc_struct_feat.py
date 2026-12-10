@@ -44,6 +44,18 @@ class StructEncoder:
 
     Supply author chain IDs and the one-based reference-to-author mapping.
     Partner features require a distinct chain B and a reliable interface.
+
+    Attributes:
+        mutations: Mutation records that receive S01-S06 during encoding.
+        pdb_path: Wild-type structure path, or None if unavailable.
+        mapping: Target sequence and its author residue identifiers.
+        chain_a: Author ID of the target chain.
+        chain_b: Author ID of the optional partner chain.
+        interface_reliable: Whether to calculate features involving the partner.
+        contact_radius: Heavy-atom contact cutoff in angstroms.
+        excluded_sequence_neighbors: Sequence distance excluded from
+            same-chain contact counts.
+        sasa_options: Solvent probe radius and resolution passed to FreeSASA.
     """
 
     def __init__(
@@ -75,6 +87,10 @@ class StructEncoder:
                 to omit from the contact count.
             sasa_probe_radius: FreeSASA solvent probe radius in angstroms.
             sasa_resolution: Number of Lee-Richards slices per atom.
+
+        Raises:
+            ValueError: If chain_a disagrees with the mapping or a mutation
+                file row is malformed.
         """
         self.pdb_path = Path(pdb_path) if pdb_path is not None else None
         self.mapping = mapping

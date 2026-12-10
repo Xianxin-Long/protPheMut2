@@ -1,10 +1,13 @@
-"""Calculate N01-N04 on NACENpy graphs of paired FoldX G01 models."""
+"""N01-N04 for virtual substitutions on the entire input WT structure."""
 
-from collections.abc import Mapping
-import json
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from functools import cached_property
+import logging
+from multiprocessing import get_context
 import os
 from pathlib import Path
-import subprocess
+from subprocess import SubprocessError
 
 from Bio.Data.PDBData import protein_letters_1to3
 from Bio.PDB.PDBExceptions import PDBException
@@ -12,6 +15,8 @@ import networkx as nx
 import numpy as np
 
 from src.utils.mutations import MutationInput, read_mutations
+from src.utils.network_structure import network_input
+from src.utils.struct_chains import ChainSequence, read_chain_sequence
 
 try:
     import nacen
@@ -20,195 +25,361 @@ except ImportError:
 
 
 _FEATURES = ("N01", "N02", "N03", "N04")
-_MISSING = np.full(len(_FEATURES), np.nan)
+_MISSING = np.full(4, np.nan)
 _DSSP = Path(__file__).resolve().parents[2] / "tools/bin/mkdssp.cmd"
+_LOG = logging.getLogger(__name__)
 
 
-def _contact_graph(path: Path, mkdssp: str | Path, residue_dis: float = 7.0,
-                   energy_threshold: float = 0.0) -> nx.Graph:
-    """Build NACENpy's contact and peptide edges on one G01 model.
-
-    Args:
-        path: Single-chain model PDB with tool chain ID A.
-        mkdssp: DSSP executable for this model.
-        residue_dis: NACENpy contact distance cutoff in angstroms.
-        energy_threshold: NACENpy contact potential threshold.
-
-    Returns:
-        The native NACENpy graph, or an empty graph for an unavailable backend
-        or a structure outside the independent A branch.
-    """
-    if nacen is None:
-        return nx.Graph()
-    structure = nacen.parsePDB(path)
-    model = next(structure.get_models())
-    if set(model.child_dict) != {"A"}:
-        return nx.Graph()
-    # NACENpy and DSSP use HIS for all three FoldX histidine protonation states.
-    for residue in model["A"]:
-        if residue.resname in {"H1S", "H2S", "H3S"}:
-            residue.resname = "HIS"
-    return nacen.NACEN(structure, residue_dis=residue_dis, energy_threshold=energy_threshold,
-                       weight_type="none", mkdssp=str(mkdssp)).graph
-
-
-def _node_metrics(graph: nx.Graph, node, max_iter: int = 10000, tol: float = 1e-13) -> np.ndarray:
-    """Calculate the four unweighted target-site metrics in Table 7a.
+def _global_metrics(graph, max_iter, tol):
+    """Compute unweighted betweenness and eigenvector centralities for all nodes.
 
     Args:
-        graph: Native contact graph including isolates.
-        node: Target residue ID in this model.
+        graph: Nonempty undirected residue contact graph.
         max_iter: Maximum number of eigenvector power iterations.
-        tol: Convergence tolerance for eigenvector centrality.
+        tol: Convergence tolerance passed to the eigenvector solver.
 
     Returns:
-        Local clustering, normalized betweenness excluding endpoints, mean
-        inverse distance and L2-normalized eigenvector centrality. The last
-        value is NaN for disconnected graphs or a failed power iteration.
+        Two node-to-centrality mappings, in betweenness and eigenvector order.
+        The eigenvector mapping is empty for disconnected graphs or if the
+        solver fails to converge.
     """
+    betweenness = nx.betweenness_centrality(graph, normalized=True, endpoints=False, weight=None)
+    if not nx.is_connected(graph):
+        return betweenness, {}
+    try:
+        eigen = nx.eigenvector_centrality(graph, max_iter=max_iter, tol=tol, weight=None)
+    except nx.PowerIterationFailedConvergence:
+        eigen = {}
+    return betweenness, eigen
+
+
+def _site_metrics(graph, node, global_metrics):
+    """Collect the four unweighted network features for one residue.
+
+    Args:
+        graph: Residue contact graph.
+        node: Residue node to evaluate in the graph.
+        global_metrics: Betweenness and eigenvector mappings for this graph.
+
+    Returns:
+        An array of clustering, betweenness, normalized harmonic centrality,
+        and eigenvector centrality, in N01–N04 order. An unavailable
+        eigenvector value is NaN.
+    """
+    betweenness, eigen = global_metrics
     distances = nx.single_source_shortest_path_length(graph, node)
-    n = len(graph)
-    harmonic = sum(1 / d for d in distances.values() if d) / (n - 1) if n > 1 else 0.0
-    eigenvector = np.nan
-    if len(distances) == n:
-        try:
-            eigenvector = nx.eigenvector_centrality(graph, max_iter=max_iter, tol=tol, weight=None)[node]
-        except nx.PowerIterationFailedConvergence:
-            pass
-    return np.array([nx.clustering(graph, node, weight=None),
-                     nx.betweenness_centrality(graph, normalized=True, endpoints=False, weight=None)[node],
-                     harmonic, eigenvector])
+    harmonic = sum(1 / d for d in distances.values() if d) / (len(graph) - 1) if len(graph) > 1 else 0.
+    return np.array([nx.clustering(graph, node, weight=None), betweenness[node],
+                     harmonic, eigen.get(node, np.nan)])
 
 
-def _pair_delta(wt, mut, wt_node, mut_node, max_iter=10000, tol=1e-13):
-    """Compare a substitution on matched models with identical residue sites.
+class _Reference:
+    """Hold the wild-type topology and contact candidates used across substitutions.
+
+    Attributes:
+        graph: Wild-type residue contact graph for the whole assembly.
+        target_nodes: Graph nodes keyed by target-chain author number and
+            insertion code.
+        candidates: Geometric contact pairs indexed by endpoint. Pairs that
+            always carry a backbone bond are omitted.
+        max_iter: Maximum iterations for eigenvector centrality.
+        tol: Convergence tolerance for eigenvector centrality.
+        energy: NACEN function that scores a pair of residue attribute mappings.
+    """
+
+    def __init__(self, net, work_to_author, target, max_iter, tol):
+        """Index target-chain nodes and contacts that a substitution can change.
+
+        Args:
+            net: Wild-type NACEN network with its graph and contact energies.
+            work_to_author: Mapping from working (chain, residue number,
+                insertion code) tuples to their author identifiers.
+            target: Chain sequence identifying the mutated chain.
+            max_iter: Maximum number of eigenvector power iterations.
+            tol: Convergence tolerance for eigenvector centrality.
+        """
+        self.graph = net.graph
+        self.max_iter = max_iter
+        self.tol = tol
+        self.energy = nacen._energy
+        self.target_nodes = {}
+        for node, attrs in self.graph.nodes(data=True):
+            insertion = attrs["insert"].strip() if isinstance(attrs["insert"], str) else ""
+            work = (attrs["chain"], attrs["resno"], insertion)
+            author = work_to_author.get(work, work)
+            if author[0] == target.chain_id:
+                self.target_nodes[author[1:]] = node
+
+        self.candidates = defaultdict(list)
+        # contact_energy includes every pair inside the Cα cutoff, even for CE >= 0.
+        for pair in net.contact_energy.itertuples(index=False):
+            edge = (pair.ResidueFrom, pair.ResidueTo)
+            # A peptide bond keeps this edge in the unweighted graph for every substitution.
+            if self.graph.get_edge_data(*edge, default={}).get("backbone"):
+                continue
+            self.candidates[edge[0]].append(edge)
+            self.candidates[edge[1]].append(edge)
+
+    @cached_property
+    def global_metrics(self):
+        """Wild-type betweenness and eigenvector centralities keyed by graph node."""
+        return _global_metrics(self.graph, self.max_iter, self.tol)
+
+    def score_site(self, job):
+        """Score all requested substitutions at a shared wild-type node.
+
+        Args:
+            job: Tuple of the node, mutant three-letter residue codes, and
+                contact energy threshold.
+
+        Returns:
+            The node and a mapping from mutant code to its N01–N04 changes.
+        """
+        node, mutants, threshold = job
+        before = _site_metrics(self.graph, node, self.global_metrics)
+        return node, {mutant: self.score(node, mutant, threshold, before) for mutant in mutants}
+
+    def score(self, node, residue, threshold, before):
+        """Measure site metric changes for a virtual residue substitution.
+
+        Args:
+            node: Target node in the wild-type graph.
+            residue: Three-letter code of the substituted amino acid.
+            threshold: Candidate contacts with energy below this value form edges.
+            before: Wild-type N01–N04 values for this node.
+
+        Returns:
+            The four site metrics after substitution minus their wild-type values.
+        """
+        graph = self.graph
+        # IDs remain WT site keys. Only the target residue type changes for ERCE.
+        substituted = {**graph.nodes[node], "resid": residue}
+        added, removed = [], []
+        for left, right in self.candidates[node]:
+            left_attrs = substituted if left == node else graph.nodes[left]
+            right_attrs = substituted if right == node else graph.nodes[right]
+            # NACENpy selects the ERCE table and its orientation from both WT DSSP classes.
+            favorable = self.energy(left_attrs, right_attrs) < threshold
+            if favorable != graph.has_edge(left, right):
+                changes = added if favorable else removed
+                changes.append((left, right))
+
+        after = before
+        if added or removed:
+            virtual = graph.copy()
+            virtual.remove_edges_from(removed)
+            virtual.add_edges_from(added)
+            metrics = _global_metrics(virtual, self.max_iter, self.tol)
+            after = _site_metrics(virtual, node, metrics)
+        return after - before
+
+
+def _init_worker(reference):
+    """Store the wild-type reference for reuse by this worker process.
 
     Args:
-        wt: Wild-type NACENpy graph.
-        mut: Mutant NACENpy graph.
-        wt_node: Native node ID of the wild-type target.
-        mut_node: Native node ID of the mutant target.
-        max_iter: Maximum number of eigenvector power iterations.
-        tol: Convergence tolerance for eigenvector centrality.
+        reference: Prepared reference network shared across the worker's jobs.
+    """
+    global _worker_reference
+    _worker_reference = reference
+
+
+def _score_site(job):
+    """Score a site using the current worker's reference network.
+
+    Args:
+        job: Tuple of the target node, mutant residue codes, and energy threshold.
 
     Returns:
-        Mutant-minus-WT metrics, with NaN for an unscorable pair or metric.
+        The node and a mapping from mutant code to its four network changes.
     """
-    if wt_node not in wt or mut_node not in mut or set(wt) - {wt_node} != set(mut) - {mut_node}:
-        return _MISSING
-    before = _node_metrics(wt, wt_node, max_iter, tol)
-    # Only the substituted residue changes its NACENpy node ID.
-    rename = {mut_node: wt_node}
-    same_edges = len(wt.edges) == len(mut.edges) and all(
-        wt.has_edge(rename.get(u, u), rename.get(v, v)) for u, v in mut.edges)
-    after = before if same_edges else _node_metrics(mut, mut_node, max_iter, tol)
-    return after - before
+    return _worker_reference.score_site(job)
+
+
+def _author_site(record):
+    """Extract the PDB author residue ID from a mutation record.
+
+    Args:
+        record: Mutation with an explicit author number or a substitution string.
+
+    Returns:
+        The residue number and insertion code, or None if the number in the
+        substitution string cannot be parsed.
+    """
+    if "author_number" in record:
+        return record["author_number"], record.get("insertion_code", "").strip()
+    token = record["mutation"][1:-1]
+    insertion = token[-1] if token[-1:].isalpha() else ""
+    try:
+        return int(token[:-1] if insertion else token), insertion
+    except ValueError:
+        return None
 
 
 class NetworkEncoder:
-    """Add N01-N04 to input mutation records using the G01 single-chain models."""
+    """Score target-chain substitutions on the contact graph of the whole assembly.
 
-    def __init__(self, path: MutationInput, g01_dir: str | Path | None,
-                 *, tool_sites: Mapping[tuple[int, str], int] | None = None,
-                 mkdssp: str | Path | None = None,
-                 residue_dis: float = 7.0, energy_threshold: float = 0.0,
-                 eigenvector_max_iter: int = 10000, eigenvector_tol: float = 1e-13) -> None:
-        """Select an existing energy run and load its requested substitutions.
+    Attributes:
+        mutations: Mutation records that receive the N01–N04 score changes.
+        wt_structure: Wild-type structure path, or None if unavailable.
+        target: Optional target sequence with its author residue identifiers.
+        chain_a: Author chain ID used when reading the target sequence.
+        mkdssp: DSSP executable used for secondary structure assignment.
+        residue_dis: Cα distance cutoff in angstroms for candidate contacts.
+        energy_threshold: Upper energy bound for a favorable contact, exclusive.
+        eigenvector_max_iter: Maximum iterations for eigenvector centrality.
+        eigenvector_tol: Convergence tolerance for eigenvector centrality.
+        num_thread: Maximum number of worker processes for site scoring.
+    """
+
+    def __init__(self, path: MutationInput, wt_structure: str | Path | None,
+                 target: ChainSequence | None = None, *, chain_a: str | None = None,
+                 mkdssp: str | Path | None = None, residue_dis: float = 7.0,
+                 energy_threshold: float = 0.0, eigenvector_max_iter: int = 10000,
+                 eigenvector_tol: float = 1e-13, num_thread: int = 1) -> None:
+        """Configure the assembly, target chain, and virtual substitution scores.
 
         Args:
-            path: A mutation file or normalized mutation records in input order.
-            g01_dir: Energy run directory or its A subdirectory.
-            tool_sites: FoldX site numbers keyed by query position and WT identity.
-                Omit when reopening saved G01 models by their original mutation names.
-            mkdssp: DSSP executable or launcher. Defaults to the bundled Windows
-                launcher when present or mkdssp on PATH.
-            residue_dis: NACENpy contact distance cutoff in angstroms.
-            energy_threshold: NACENpy contact potential threshold.
-            eigenvector_max_iter: Maximum number of eigenvector power iterations.
+            path: Two-column mutation file or iterable of parsed records.
+            wt_structure: Wild-type PDB or mmCIF file for the complete assembly.
+            target: Optional target-chain sequence and author residue mapping.
+            chain_a: Author chain ID used to read the sequence if target is
+                omitted. Defaults to A in that case.
+            mkdssp: Optional path or command for the DSSP executable.
+            residue_dis: Cα distance cutoff in angstroms for candidate contacts.
+            energy_threshold: Candidate pairs form contacts below this energy.
+            eigenvector_max_iter: Maximum number of eigenvector iterations.
             eigenvector_tol: Convergence tolerance for eigenvector centrality.
+            num_thread: Maximum number of site-scoring worker processes.
+
+        Raises:
+            ValueError: If num_thread is less than one or a mutation file row
+                is malformed.
         """
-        self.g01_dir = Path(g01_dir) if g01_dir is not None else None
-        if self.g01_dir is not None and self.g01_dir.name != "A":
-            self.g01_dir /= "A"
-        self.tool_sites = tool_sites
+        self.wt_structure = Path(wt_structure) if wt_structure is not None else None
+        self.target = target
+        self.chain_a = chain_a if chain_a is not None else (target.chain_id if target else "A")
         self.mkdssp = mkdssp or (_DSSP if os.name == "nt" and _DSSP.is_file() else "mkdssp")
         self.residue_dis = residue_dis
         self.energy_threshold = energy_threshold
         self.eigenvector_max_iter = eigenvector_max_iter
         self.eigenvector_tol = eigenvector_tol
+        if num_thread < 1:
+            raise ValueError("num_thread must be a positive integer")
+        self.num_thread = num_thread
         self.read_mutations(path)
 
     def read_mutations(self, path: MutationInput) -> None:
-        """Replace the input mutation records.
+        """Replace the encoder's mutation records in input order.
 
         Args:
-            path: A mutation file or normalized mutation records.
+            path: Two-column mutation file or an iterable of parsed records.
+
+        Raises:
+            ValueError: A file row has invalid fields or a malformed substitution.
         """
-        self.mutations = read_mutations(path)
+        self.mutations = read_mutations(path, target=self.target)
 
-    def _variant_features(self, record, variants, required_pairs):
-        """Average the same-run model differences for a mapped substitution.
+    def _target_site(self, record, sequence):
+        """Resolve a mutation to the target chain's author residue ID.
 
         Args:
-            record: Mutation record with wild-type and mutant identities.
-            variants: Variant records from the energy manifest.
-            required_pairs: Number of matched G01 pairs expected for the run.
+            record: Mutation record with its wild-type letter and site.
+            sequence: Target chain sequence and author residue mapping.
 
         Returns:
-            Four mutant-minus-WT differences in feature order, or NaN for a missing pair.
+            The author residue number and insertion code, or None for an
+            unresolved site, a wild-type mismatch, or conflicting coordinates.
+        """
+        author = _author_site(record)
+        pos = record.get("position")
+        if self.target is None:
+            pos = sequence.query_position(*author) if author is not None else None
+        if pos is None or not 1 <= pos <= len(sequence.sequence) or sequence.sequence[pos - 1] != record["wt"]:
+            return None
+        mapped = sequence.residue_ids[pos - 1]
+        if "author_number" in record and mapped != author:
+            return None
+        return mapped
+
+    def _prepare_network(self):
+        """Build the wild-type contact network for the input assembly.
+
+        Returns:
+            The target sequence, NACEN network, and indexed reference. On a
+            handled preparation error, sets N01–N04 to NaN for every mutation
+            and returns None.
         """
         try:
-            branch = variants[record["mutation"]]["G01"]
-            pairs = branch["runs"]
-            if len(pairs) != required_pairs or {p["run"] for p in pairs} != set(range(required_pairs)):
-                return _MISSING
-            folder = self.g01_dir.parent / branch["directory"]
-            if self.tool_sites is not None:
-                number = self.tool_sites.get((record["position"], record["wt"]))
-                if number is None or branch.get("tool_number", number) != number:
-                    return _MISSING
-            elif "tool_number" in branch:
-                number = branch["tool_number"]
+            target = self.target or read_chain_sequence(self.wt_structure, self.chain_a)
+            coordinates, work_to_author = network_input(self.wt_structure)
+            net = nacen.NACEN(coordinates, residue_dis=self.residue_dis, energy_threshold=self.energy_threshold,
+                              weight_type="none", mkdssp=str(self.mkdssp))
+            reference = _Reference(net, work_to_author, target, self.eigenvector_max_iter, self.eigenvector_tol)
+        except (OSError, ValueError, TypeError, ImportError, KeyError, StopIteration, PDBException, SubprocessError) as exc:
+            _LOG.warning("WT network unavailable: %s", exc)
+            for record in self.mutations:
+                record.update(zip(_FEATURES, _MISSING))
+            return None
+        return target, net, reference
+
+    def _group_sites(self, target, net, reference):
+        """Group mutations by network node and mutant residue for scoring.
+
+        Args:
+            target: Chain sequence used to locate each mutation.
+            net: Wild-type NACEN network used to check residue identity.
+            reference: Index mapping target-chain author sites to graph nodes.
+
+        Returns:
+            A nested mapping from node and three-letter mutant code to matching
+            records. Records that cannot be scored receive NaN for N01–N04.
+        """
+        sites = defaultdict(dict)
+        for record in self.mutations:
+            site = self._target_site(record, target)
+            node = reference.target_nodes.get(site)
+            wt = protein_letters_1to3.get(record["wt"])
+            mutant = protein_letters_1to3.get(record["mut"])
+            if node is not None and mutant is not None and net.graph.nodes[node]["resid"] == wt:
+                sites[node].setdefault(mutant, []).append(record)
             else:
-                # Older FoldX runs retain the actual substitution passed to BuildModel.
-                substitution = (folder / "individual_list.txt").read_text(encoding="ascii").strip()
-                if (not substitution.startswith(record["wt"] + "A")
-                        or not substitution.endswith(record["mut"] + ";")):
-                    return _MISSING
-                number = int(substitution[2:-2])
-            wt_node = f"A:{number}:{protein_letters_1to3.get(record['wt'])}"
-            mut_node = f"A:{number}:{protein_letters_1to3.get(record['mut'])}"
-            deltas = []
-            for pair in pairs:
-                # The energy backend adds these fields only after validating both
-                # models. Network features can still use a pair with missing scores.
-                if "wt_energy" not in pair or "mut_energy" not in pair:
-                    return _MISSING
-                wt = _contact_graph(folder / pair["wt"], self.mkdssp, self.residue_dis, self.energy_threshold)
-                mut = _contact_graph(folder / pair["mut"], self.mkdssp, self.residue_dis, self.energy_threshold)
-                deltas.append(_pair_delta(wt, mut, wt_node, mut_node,
-                                          self.eigenvector_max_iter, self.eigenvector_tol))
-            return np.mean(deltas, axis=0)
-        except (OSError, ValueError, TypeError, KeyError, StopIteration, PDBException, subprocess.SubprocessError):
-            return _MISSING
+                record.update(zip(_FEATURES, _MISSING))
+
+        return sites
+
+    def _parallel_scores(self, reference, jobs, workers):
+        """Distribute site-scoring jobs across worker processes.
+
+        Args:
+            reference: Wild-type network reference used by each worker.
+            jobs: Site jobs containing a node, mutant codes, and energy threshold.
+            workers: Maximum number of worker processes.
+
+        Returns:
+            A list of (node, scores by mutant code) pairs in job order.
+        """
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+                                 initializer=_init_worker, initargs=(reference,)) as pool:
+            futures = [pool.submit(_score_site, job) for job in jobs]
+            return [future.result() for future in futures]
 
     def encode(self) -> None:
-        """Write N01-N04 in place, preserving input order and missing values."""
-        variants = {}
-        required_pairs = 0
-        if self.g01_dir is not None:
-            try:
-                manifest = json.loads((self.g01_dir.parent / "energy_manifest.json").read_text(encoding="utf-8"))
-                if "foldx" in manifest or "evoef" in manifest:
-                    required_pairs = manifest["required_pairs"]
-                    if isinstance(required_pairs, int) and required_pairs > 0:
-                        variants = manifest["variants"]
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-
-        scores = {}
-        for record in self.mutations:
-            key = (record["mutation"], record["position"])
-            if key not in scores:
-                scores[key] = self._variant_features(record, variants, required_pairs)
-            record.update(zip(_FEATURES, scores[key]))
+        """Write the four mutant-minus-WT scores into each mutation record in input order."""
+        prepared = self._prepare_network()
+        if prepared is None:
+            return
+        target, net, reference = prepared
+        sites = self._group_sites(target, net, reference)
+        jobs = [(node, tuple(mutants), self.energy_threshold) for node, mutants in sites.items()]
+        workers = min(self.num_thread, len(jobs))
+        if workers > 1:
+            # Compute WT centralities once before sharing them with all workers.
+            _ = reference.global_metrics
+            scores = self._parallel_scores(reference, jobs, workers)
+        else:
+            scores = [reference.score_site(job) for job in jobs]
+        for node, mutant_scores in scores:
+            for mutant, values in mutant_scores.items():
+                for record in sites[node][mutant]:
+                    record.update(zip(_FEATURES, values))

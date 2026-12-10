@@ -19,10 +19,21 @@ def encode_features(
 ) -> tuple[np.ndarray, tuple[str, ...]]:
     """Encode all generated CSV features, or a subset in the requested order.
 
-    Returns the numeric matrix and one logical group ID per encoded column.
-    S02 contributes four indicator columns (helix, strand, coil, missing)
-    with the same group ID. Numeric missing values are left for fold-local
-    imputation. Encoding uses a fixed dictionary and learns no statistics.
+    Encoding uses a fixed dictionary and leaves numeric missing values for
+    fold-local imputation.
+
+    Args:
+        frame: Feature table with one row per sample.
+        feature_ids: Distinct feature IDs in the desired output order.
+
+    Returns:
+        A numeric matrix and one logical group ID per encoded column. S02
+        contributes four columns (helix, strand, coil, missing) with ID S02.
+
+    Raises:
+        KeyError: If a requested feature column is missing from the table.
+        ValueError: If the selection is empty, contains duplicate or unknown
+            IDs, or a feature contains an invalid state or numeric value.
     """
     ids = (feature_ids,) if isinstance(feature_ids, str) else tuple(feature_ids)
     if not ids or len(set(ids)) != len(ids):
@@ -96,6 +107,21 @@ def calibration_seed(split_seed: int, fold: int = 0) -> int:
 
 
 def _stratified_folds(labels, random_state: int, n_splits: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Split row indices into shuffled folds stratified by class.
+
+    Args:
+        labels: Class label for each input row.
+        random_state: Seed for shuffling rows within each class.
+        n_splits: Number of folds to generate.
+
+    Returns:
+        One pair of training and validation index arrays per fold, relative
+        to the supplied rows.
+
+    Raises:
+        ValueError: If there are fewer than two classes, a class has fewer
+            rows than folds, or the fold count is invalid.
+    """
     labels = np.asarray(labels)
     counts = np.unique(labels, return_counts=True)[1]
     if len(counts) < 2 or counts.min() < n_splits:
@@ -105,12 +131,36 @@ def _stratified_folds(labels, random_state: int, n_splits: int) -> list[tuple[np
 
 
 def calibration_split(labels, random_state: int, n_splits: int = 2) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Create stratified calibration folds with all classes on both sides."""
+    """Create stratified calibration folds with all classes on both sides.
+
+    Args:
+        labels: Class label for each row in the current training subset.
+        random_state: Seed for shuffling the calibration folds.
+        n_splits: Number of folds used for calibration.
+
+    Returns:
+        Training and calibration index arrays for each fold, relative to labels.
+
+    Raises:
+        ValueError: If the class counts or fold count cannot support the split.
+    """
     return _stratified_folds(labels, random_state, n_splits)
 
 
 def stratified_cv_split(labels, random_state: int, n_splits: int = 3) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Build stratified folds for tuning and out-of-fold predictions."""
+    """Build stratified folds for tuning and out-of-fold predictions.
+
+    Args:
+        labels: Class labels for the training rows.
+        random_state: Seed for shuffling the folds.
+        n_splits: Number of cross-validation folds.
+
+    Returns:
+        Training and validation index arrays for each fold, relative to labels.
+
+    Raises:
+        ValueError: If the class counts or fold count cannot support the split.
+    """
     return _stratified_folds(labels, random_state, n_splits)
 
 
@@ -118,7 +168,23 @@ def make_variant_split(
     frame: pd.DataFrame, split_id: int, seed: int, *,
     test_size: float = 0.2, inner_cv_folds: int = 3,
 ) -> VariantSplit:
-    """Hold out a stratified test fraction and split the remaining rows for inner CV."""
+    """Hold out a stratified test fraction and split the remaining rows for inner CV.
+
+    Args:
+        frame: Sample table with a nonmissing class label in each row.
+        split_id: One-based repeat number assigned to the result.
+        seed: Seed for the holdout and the derived inner-fold seed.
+        test_size: Fraction of input rows to hold out.
+        inner_cv_folds: Number of stratified folds within the training partition.
+
+    Returns:
+        A split with holdout indices relative to frame and fold indices
+        relative to its training partition.
+
+    Raises:
+        ValueError: If labels are missing, an inner fold cannot represent all
+            classes, or a class has fewer than two held-out rows.
+    """
     labels = frame["label"]
     if labels.isna().any():
         raise ValueError("Every input row requires a label.")
@@ -136,5 +202,15 @@ def make_variant_split(
 
 
 def make_splits(frame: pd.DataFrame) -> list[VariantSplit]:
-    """Build the five class-stratified holdouts in the study's fixed seed order."""
+    """Build the five class-stratified holdouts in the study's fixed seed order.
+
+    Args:
+        frame: Sample table with a label column for stratification.
+
+    Returns:
+        Five holdouts, each with cross-validation folds for its training rows.
+
+    Raises:
+        ValueError: If labels are missing or class counts cannot support a split.
+    """
     return [make_variant_split(frame, i, seed) for i, seed in enumerate(HOLDOUT_SEEDS, 1)]

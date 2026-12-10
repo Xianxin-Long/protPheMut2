@@ -64,7 +64,7 @@ def calculate_sequence_weights(
 
 
 @numba.njit
-def _calculate_weighted_counts(
+def calculate_weighted_counts(
     encoded_msa: np.ndarray,
     weights: np.ndarray,
 ) -> np.ndarray:
@@ -123,7 +123,7 @@ def calculate_site_entropy(
         weights = np.asarray(weights, dtype=np.float64)
         if weights.shape != (encoded_msa.shape[0],):
             raise ValueError("weights must have shape (n_sequences,)")
-    counts = _calculate_weighted_counts(encoded_msa, weights)
+    counts = calculate_weighted_counts(encoded_msa, weights)
     entropies = np.full(len(counts), np.nan)
     for j, site_counts in enumerate(counts):
         total_weight = site_counts.sum()

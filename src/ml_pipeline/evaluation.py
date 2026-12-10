@@ -101,8 +101,16 @@ def evaluation(
 ) -> dict:
     """Score a fitted classifier on held-out rows using the requested ROC grid size.
 
-    The test labels must be integer indices in the model's probability-column order.
-    Returns the scalar metrics and ROC/PR curves defined by evaluate_predictions.
+    Args:
+        model: Fitted classifier that supplies predictions and class probabilities.
+        X_test: Held-out feature rows in the model's training-column order.
+        y_test: Integer labels indexing the model's probability columns, with
+            one label per row and all classes represented.
+        n_points: Number of points in the uniform false-positive-rate grid.
+
+    Returns:
+        The scalar metrics and macro ROC and precision-recall curve tuples
+        defined by evaluate_predictions.
     """
     return evaluate_predictions(
         y_test, model.predict(X_test), model.predict_proba(X_test), n_points=n_points,

@@ -20,7 +20,16 @@ ResidueID = tuple[int, str]
 
 @dataclass(frozen=True)
 class ChainSequence:
-    """One query letter and optional author residue ID at each sequence position."""
+    """A chain's query sequence and its mapping to author residue IDs.
+
+    Attributes:
+        chain_id: Author chain identifier in the input structure.
+        sequence: Query sequence in one-letter amino acid codes.
+        residue_ids: One (author number, insertion code) pair per query
+            position, or None for a position without a unique mapping.
+        observed_only: Whether the sequence was assembled from coordinates
+            alone because a declared polymer sequence was unavailable.
+    """
 
     chain_id: str
     sequence: str
@@ -28,6 +37,11 @@ class ChainSequence:
     observed_only: bool = False
 
     def __post_init__(self):
+        """Validate the sequence map and mark repeated author IDs as unmapped.
+
+        Raises:
+            ValueError: The number of residue IDs differs from the sequence length.
+        """
         if len(self.sequence) != len(self.residue_ids):
             raise ValueError("Each query position requires one residue mapping entry")
         counts = Counter(self.residue_ids)
@@ -38,14 +52,29 @@ class ChainSequence:
 
     @cached_property
     def _query_positions(self) -> dict[ResidueID, int]:
+        """One-based query indices keyed by uniquely assigned author residue ID."""
         return {key: pos for pos, key in enumerate(self.residue_ids, 1) if key is not None}
 
     def query_position(self, number: int, insertion_code: str = "") -> int | None:
-        """Return the one-based query index for a unique author number and insertion code."""
+        """Look up a query position by its author residue ID.
+
+        Args:
+            number: Author residue number.
+            insertion_code: Author insertion code, or an empty string when absent.
+
+        Returns:
+            The one-based query index, or None if the ID has no unique mapping.
+        """
         return self._query_positions.get((number, insertion_code.strip()))
 
     def sequence_distances(self) -> tuple[int, ...]:
-        """Sequence coordinates used only for the intrachain contact neighbour filter."""
+        """Calculate sequence coordinates for filtering intrachain contact neighbors.
+
+        Returns:
+            A tuple of sequence coordinates starting at one. Coordinate-only
+            chains preserve forward author-number gaps and count inserted
+            residues separately. Declared sequences use consecutive positions.
+        """
         if not self.observed_only:
             return tuple(range(1, len(self.sequence) + 1))
         distances = [1]
@@ -58,12 +87,31 @@ class ChainSequence:
 
 
 def _first_model(path: Path) -> Model:
+    """Read the first coordinate model from a structure file.
+
+    Args:
+        path: Path to a PDB or mmCIF file.
+
+    Returns:
+        The first model in file order.
+
+    Raises:
+        StopIteration: The parsed structure contains no models.
+    """
     parser = MMCIFParser(QUIET=True) if path.suffix.lower() in {".cif", ".mmcif"} else PDBParser(QUIET=True)
     return next(parser.get_structure("wt", path).get_models())
 
 
 def _sequence_residues(chain: Chain):
-    """Include amino acids from the coordinate records, in file order."""
+    """Iterate over amino acids in the coordinate records in file order.
+
+    Args:
+        chain: Structure chain containing the observed residues.
+
+    Yields:
+        An (author residue ID, one-letter code) pair for each amino acid.
+        Standard ATOM records named UNK use the code X.
+    """
     for residue in chain:
         if residue.is_disordered() == 2:
             selected = min(_conformers(residue), key=lambda item: item[0], default=None)
@@ -77,7 +125,14 @@ def _sequence_residues(chain: Chain):
 
 
 def protein_chain_ids(path: str | Path) -> tuple[str, ...]:
-    """Author IDs of chains containing amino acid coordinates in the first model."""
+    """Identify chains with amino acid coordinates in the first model.
+
+    Args:
+        path: Path to a PDB or mmCIF structure.
+
+    Returns:
+        A tuple of author chain IDs in model order.
+    """
     model = _first_model(Path(path))
     return tuple(chain.id for chain in model if next(_sequence_residues(chain), None) is not None)
 
@@ -87,6 +142,15 @@ def _map_pdb_segments(sequence: str, entries: list[tuple[ResidueID, str]]) -> tu
 
     Earliest and latest ordered placements agree exactly when a run has a unique
     start. Repeats with multiple valid placements therefore stay unmapped.
+
+    Args:
+        sequence: Declared one-letter chain sequence.
+        entries: Ordered pairs of author residue IDs and one-letter codes.
+
+    Returns:
+        One author residue ID per unambiguous sequence position, with None
+        elsewhere. If whole runs cannot be placed, the mapping uses matches
+        shared by every longest common subsequence.
     """
     blocks = []
     for index, (key, letter) in enumerate(entries):
@@ -106,7 +170,17 @@ def _map_pdb_segments(sequence: str, entries: list[tuple[ResidueID, str]]) -> tu
 
 
 def _place_runs(sequence, blocks):
-    """Map runs with the same earliest and latest feasible start in sequence."""
+    """Find runs with a unique ordered placement in the declared sequence.
+
+    Args:
+        sequence: Declared one-letter chain sequence.
+        blocks: Ordered runs of (author residue ID, one-letter code) pairs.
+
+    Returns:
+        A tuple indexed by sequence position with author IDs for uniquely
+        placed runs and None elsewhere. Returns None if the runs cannot all
+        be placed in order.
+    """
     fragments = ["".join(letter for _, letter in block) for block in blocks]
     left, right = [], []
     start, end = 0, len(sequence)
@@ -133,8 +207,24 @@ def _unambiguous_matches(sequence, entries):
     An exact pair can be the kth match of an optimal alignment if its best
     prefix and suffix together give the optimal total. When only one pair
     can occupy rank k, every optimal alignment agrees on its coordinates.
+
+    Args:
+        sequence: Declared one-letter chain sequence.
+        entries: Ordered pairs of author residue IDs and one-letter codes.
+
+    Returns:
+        A tuple indexed by sequence position with an author residue ID for
+        each unambiguous match and None for every other position.
     """
     def extend(lengths, equal):
+        """Update one row of longest-common-subsequence lengths in place.
+
+        Args:
+            lengths: Best lengths for sequence prefixes before this residue,
+                including the empty prefix.
+            equal: Boolean mask of sequence letters matching the new residue,
+                in the traversal order of lengths.
+        """
         candidates = np.maximum(lengths[1:], lengths[:-1] + equal)
         np.maximum.accumulate(candidates, out=lengths[1:])
 
@@ -177,6 +267,19 @@ def _unambiguous_matches(sequence, entries):
 
 
 def _pdb_chain_sequence(path, chain_id, serial, observed):
+    """Map PDB author residue IDs onto the declared chain sequence.
+
+    Args:
+        path: Path to the PDB file containing the chain.
+        chain_id: Author chain ID.
+        serial: Model serial number used to select missing-residue records.
+        observed: Ordered pairs of author residue IDs and one-letter codes
+            from the model's coordinates.
+
+    Returns:
+        The chain sequence and its residue mapping, using only observed
+        residues when the chain has no SEQRES records.
+    """
     declared, missing = [], {}
     with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -200,6 +303,18 @@ def _pdb_chain_sequence(path, chain_id, serial, observed):
 
 
 def _cif_chain_sequence(path, chain_id, observed):
+    """Map mmCIF polymer sequence positions to author residue IDs.
+
+    Args:
+        path: Path to the mmCIF file containing the polymer and atom records.
+        chain_id: Author chain ID.
+        observed: Ordered pairs of author residue IDs and one-letter codes
+            from the first model's coordinates.
+
+    Returns:
+        The chain sequence with unresolved or ambiguous positions unmapped.
+        Falls back to the observed residues when no polymer sequence is available.
+    """
     cif = MMCIF2Dict(path)
     prefix = "_pdbx_poly_seq_scheme."
     slots = defaultdict(set)
@@ -256,12 +371,34 @@ def _cif_chain_sequence(path, chain_id, observed):
 
 
 def _observed_sequence(chain_id, observed):
+    """Build a chain sequence from coordinate records alone.
+
+    Args:
+        chain_id: Author chain ID.
+        observed: Ordered pairs of author residue IDs and one-letter codes.
+
+    Returns:
+        A coordinate-only chain sequence in the order of the supplied residues.
+    """
     return ChainSequence(chain_id, "".join(aa for _, aa in observed),
                          tuple(key for key, _ in observed), observed_only=True)
 
 
 def read_chain_sequence(path: str | Path, chain_id: str) -> ChainSequence:
-    """Build the MSA query and its author residue mapping from a single structure."""
+    """Build the MSA query and author residue mapping for one chain.
+
+    Args:
+        path: Path to a PDB or mmCIF structure.
+        chain_id: Author ID of the chain to read from the first model.
+
+    Returns:
+        A chain sequence and position map based on the declared polymer
+        sequence, or on observed residues when no declared sequence is available.
+
+    Raises:
+        ValueError: The chain is missing from the first model or contains no
+            amino acid coordinates.
+    """
     path = Path(path)
     model = _first_model(path)
     if chain_id not in model:
@@ -275,7 +412,16 @@ def read_chain_sequence(path: str | Path, chain_id: str) -> ChainSequence:
 
 
 def mapped_residues(mapping: ChainSequence, target: Chain) -> dict[int, Residue]:
-    """Look up every resolved target residue in the query's author coordinate map."""
+    """Look up resolved target residues by their mapped query positions.
+
+    Args:
+        mapping: Query sequence and its author residue IDs.
+        target: Coordinate chain containing the residues to look up.
+
+    Returns:
+        A dictionary from one-based query indices to residues found at the
+        corresponding author numbers and insertion codes in the target chain.
+    """
     mapped = {}
     for pos, key in enumerate(mapping.residue_ids, 1):
         if key is not None:

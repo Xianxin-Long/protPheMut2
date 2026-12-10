@@ -8,7 +8,6 @@ from Bio.Data.PDBData import protein_letters_3to1
 from Bio.PDB import MMCIFParser, PDBIO, PDBParser
 from Bio.PDB.Chain import Chain
 from Bio.PDB.ic_data import residue_atom_bond_state
-from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from Bio.PDB.Model import Model
 from Bio.PDB.PDBExceptions import PDBConstructionException
 
@@ -35,149 +34,111 @@ def missing_heavy_atoms(aa, atoms):
     return sorted(required.difference(atoms))
 
 
-def _source_notes(path, is_cif):
-    """Read construct annotations and explicit chain ends from the source structure.
+def _chain_ends(path):
+    """Read explicit TER boundaries from the first PDB model for FoldX numbering.
 
     Args:
-        path: Path to the structure file.
-        is_cif: Whether the input is an mmCIF file.
+        path: Path to the input PDB file.
 
     Returns:
-        A pair containing the annotations and the set of chain ends. PDB
-        annotations retain their original lines. Each PDB chain end is an
-        (author chain, residue number, insertion code) tuple. For mmCIF,
-        annotations are keyed by field name and the set of chain ends is empty.
+        A set of (chain ID, author residue number, insertion code) tuples
+        identifying the last atom-bearing residue before each TER record.
     """
-    if is_cif:
-        data = MMCIF2Dict(path)
-        notes = {key: values for key, values in data.items()
-                 if key in {"_entity.pdbx_mutation", "_entity.pdbx_description"}
-                 or key.startswith(("_struct_ref_seq_dif.", "_pdbx_struct_mod_residue."))}
-        return notes, set()
-    notes, ends = [], set()
+    ends = set()
     previous = None
     with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             if line.startswith("ENDMDL"):
                 break
-            if line.startswith(("COMPND", "SEQADV", "MODRES", "EXPDTA", "DBREF", "TITLE ")):
-                notes.append(line.rstrip())
-            elif line.startswith("ATOM  "):
+            if line.startswith("ATOM  "):
                 previous = (line[21:22], int(line[22:26]), line[26:27].strip())
             elif line.startswith("TER") and previous is not None:
                 ends.add(previous)
-    return notes, ends
+    return ends
 
 
-def _tool_numbers(residues, author_chain, ends, peptide_break_distance=1.8):
-    """Assign distinct numbers to inserted residues and leave gaps at peptide breaks.
+def _tool_numbers(residues, author_chain, ends, peptide_break_distance):
+    """Assign unique FoldX residue numbers with gaps at peptide breaks.
 
     Args:
-        residues: Nonempty sequence of residues in structure order.
-        author_chain: Author chain ID of the residues.
-        ends: Set of (author chain, residue number, insertion code) tuples
-            marking explicit chain ends in the source.
-        peptide_break_distance: C–N distance in angstroms at or above which
-            a peptide bond is treated as broken.
+        residues: Nonempty sequence of residues in chain order.
+        author_chain: Original chain ID used to match explicit termini.
+        ends: Author residue addresses preceding PDB TER records.
+        peptide_break_distance: C-to-N distance in angstroms at or above
+            which two successive residues are considered disconnected.
 
     Returns:
-        A list of tool numbers in input order and a list of numbering gaps.
-        Each gap identifies the original residues on either side.
+        One integer per residue in input order. Numbering is compacted if
+        the original spacing would exceed the four-digit PDB field.
     """
-    steps, breaks = [], []
+    steps = []
     for prev, curr in pairwise(residues):
-        before = [prev.id[1], prev.id[2].strip()]
-        after = [curr.id[1], curr.id[2].strip()]
-        broken = ((author_chain, *before) in ends or "C" not in prev or "N" not in curr
-                  or prev["C"] - curr["N"] >= peptide_break_distance)
-        step = max(after[0] - before[0], 2 if broken else 1)
-        steps.append(step)
-        if step > 1:
-            breaks.append({"before": before, "after": after})
+        end = (author_chain, prev.id[1], prev.id[2].strip()) in ends
+        broken = end or "C" not in prev or "N" not in curr or prev["C"] - curr["N"] >= peptide_break_distance
+        steps.append(max(curr.id[1] - prev.id[1], 2 if broken else 1))
     numbers = list(accumulate(steps, initial=max(1, residues[0].id[1])))
     if numbers[-1] > 9999:  # Compact long mmCIF author numbers for PDB output.
         numbers = list(accumulate((min(s, 2) for s in steps), initial=1))
-    return numbers, breaks
+    return numbers
 
 
-def prepare_structure(
-    pdb_path: Path | None, group_a: tuple[str, ...],
-    group_b: tuple[str, ...], folder: Path, residue_map: ChainSequence, *,
-    peptide_break_distance: float = 1.8,
-):
-    """Build in-memory target sites and write the PDB inputs used by FoldX.
-
-    Positions count from one in the target chain's derived FASTA sequence.
-    If a sequence site maps successfully, write the first chain of group A.
-    Also write the complex when group B is specified and both groups are
-    complete.
+def prepare_structure(pdb_path: Path | None, group_a: tuple[str, ...], group_b: tuple[str, ...],
+                      folder: Path, residue_map: ChainSequence, peptide_break_distance: float = 1.8):
+    """Write FoldX inputs and map eligible target residues to working numbers.
 
     Args:
-        pdb_path: Path to the PDB or mmCIF assembly, or None.
-        group_a: Author chain IDs in group A. The first chain carries the
-            reference sequence mapping.
-        group_b: Author chain IDs in group B, or an empty tuple for no partner.
-        folder: Directory for each branch's input.pdb.
-        residue_map: Query sequence and residue correspondence for group A's first chain.
-        peptide_break_distance: C–N distance threshold for a peptide break
-            when assigning tool residue numbers, in angstroms.
+        pdb_path: Path to a PDB or mmCIF assembly, or None.
+        group_a: Author IDs of the first group, with the target chain first.
+        group_b: Author IDs of the partner group. An empty group omits the
+            complex input.
+        folder: Parent directory of the A and AB input directories.
+        residue_map: Query sequence and author residue IDs for the target chain.
+        peptide_break_distance: C-to-N distance threshold in angstroms for a
+            break between successive residues.
 
     Returns:
-        A mapping from reference positions to residue records, a pair of tool
-        chain strings for the two groups, and structure metadata. A missing or
-        unreadable source yields an empty mapping and two empty chain strings.
+        A pair containing the map from (one-based query position, wild-type
+        letter) to FoldX residue number and the two groups' working chain
+        strings. Missing or unreadable input yields an empty map and strings.
+
+    Raises:
+        ValueError: The residue map does not describe the first chain in group A.
     """
     if pdb_path is None:
-        return {}, ("", ""), {"source_structure": None}
+        return {}, ("", "")
     if not group_a or group_a[0] != residue_map.chain_id:
         raise ValueError("The residue map must describe the first chain of group A")
     is_cif = pdb_path.suffix.lower() in {".cif", ".mmcif"}
     parser = MMCIFParser(QUIET=True) if is_cif else PDBParser(QUIET=True)
     try:
         model = next(parser.get_structure("wt", pdb_path).get_models())
-        notes, ends = _source_notes(pdb_path, is_cif)
+        ends = set() if is_cif else _chain_ends(pdb_path)
     except (OSError, ValueError, KeyError, StopIteration, PDBConstructionException):
-        return {}, ("", ""), {"source_structure": str(pdb_path)}
+        return {}, ("", "")
 
     chain_ids = dict(zip(group_a + group_b, _TOOL_CHAINS))
     groups = tuple("".join(chain_ids[ch] for ch in group) for group in (group_a, group_b))
-    removed = [{"author_chain": ch.id, "author_number": res.id[1],
-                "insertion_code": res.id[2].strip(), "name": res.resname}
-               for ch in model for res in ch
-               if res.id[0] != " " or res.resname not in protein_letters_3to1]
-    context = {
-        "source_structure": str(pdb_path.resolve()),
-        "model": model.serial_num, "group_a": list(group_a), "group_b": list(group_b),
-        "author_to_tool_chain": chain_ids, "excluded_chains": [
-            ch.id for ch in model if ch.id not in chain_ids],
-        "removed_residues": removed, "construct_annotations": notes,
-        "chain_coverage": {}, "backbone_breaks": {},
-    }
-    folder.mkdir(parents=True, exist_ok=True)
     sites, selected = {}, {}
     for source, tool_id in chain_ids.items():
         chain = _protein_chain(model, source, tool_id)
         if not chain:
             continue
         residues = list(chain)
-        numbers, breaks = _tool_numbers(residues, source, ends, peptide_break_distance)
-        context["backbone_breaks"][source] = breaks
-        context["chain_coverage"][source] = len(chain)
+        numbers = _tool_numbers(residues, source, ends, peptide_break_distance)
         selected[source] = Chain(tool_id)
         for residue, number in zip(residues, numbers):
             _, author_number, insertion = residue.id
             if source == residue_map.chain_id:
                 pos = residue_map.query_position(author_number, insertion.strip())
                 aa = protein_letters_3to1[residue.resname]
-                if pos is not None and residue_map.sequence[pos - 1] == aa:
-                    sites[pos] = {"tool_number": number, "wt": aa,
-                                  "complete_backbone": _BACKBONE.issubset(residue.child_dict)}
+                if pos is not None and residue_map.sequence[pos - 1] == aa and _BACKBONE.issubset(residue.child_dict):
+                    sites[pos, aa] = number
             chain.detach_child(residue.id)
             residue.id = (" ", number, " ")
             selected[source].add(residue)
 
     if not sites:
-        return sites, groups, context
+        return sites, groups
 
     branches = {"A": group_a[:1]}
     if group_b and selected.keys() == chain_ids.keys():
@@ -188,7 +149,7 @@ def prepare_structure(
         for source in chains:
             structure.add(selected[source])
         directory = folder / branch
-        directory.mkdir(exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
         writer.set_structure(structure)
         writer.save(str(directory / "input.pdb"))
-    return sites, groups, context
+    return sites, groups

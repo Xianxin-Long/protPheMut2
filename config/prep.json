@@ -16,8 +16,7 @@
     "relax_stiffness": 10.0,
     "relax_max_outer_iterations": 3,
     "max_template_hits": 20,
-    "recompile_padding": 10,
-    "dpi": 200
+    "recompile_padding": 10
   },
   "colabfold_http": {
     "connect_timeout_seconds": 30,

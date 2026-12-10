@@ -21,6 +21,20 @@ def read_mutations(path_or_records: MutationInput, *, target: "ChainSequence | N
     site or WT mismatch. Without a target, plain numeric positions are
     one-based sequence indices and author sites with insertion codes stay
     unresolved. Each encoder receives its own copy of the records.
+
+    Args:
+        path_or_records: File with a label and substitution per line, or an
+            iterable of previously parsed mutation records.
+        target: Optional target chain used to resolve author sites in a file.
+
+    Returns:
+        A list of mutation dictionaries in input order. For file input,
+        supplying a target also preserves the label, author residue number,
+        and insertion code. Preparsed records are shallow-copied.
+
+    Raises:
+        ValueError: A file row lacks the two required fields or contains an
+            invalid substitution.
     """
     if not isinstance(path_or_records, (str, Path)):
         return [dict(record) for record in path_or_records]

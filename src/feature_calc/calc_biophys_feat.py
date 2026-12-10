@@ -43,18 +43,33 @@ _SCALES = {
 
 
 class BiophysEncoder:
-    """Adds mutant-minus-wild-type biophysical features to mutation records."""
+    """Compute mutant-minus-wild-type differences on six biophysical scales.
+
+    Attributes:
+        mutations: Mutation records in input order, updated by encode() with
+            the P01-P06 differences.
+    """
 
     def __init__(self, path: MutationInput) -> None:
         """Load single amino acid substitutions for encoding.
 
         Args:
             path: Mutation file or parsed mutation records.
+
+        Raises:
+            ValueError: If a file row has invalid fields or a malformed substitution.
         """
         self.read_mutations(path)
 
     def read_mutations(self, path: MutationInput) -> None:
-        """Read a mutation file or copy the supplied records for this encoder."""
+        """Replace the encoder's mutation records in input order.
+
+        Args:
+            path: Two-column mutation file or iterable of parsed records to copy.
+
+        Raises:
+            ValueError: If a file row has invalid fields or a malformed substitution.
+        """
         self.mutations = read_mutations(path)
 
     def encode(self) -> None:

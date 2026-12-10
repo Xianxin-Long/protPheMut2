@@ -90,8 +90,8 @@ def residue_asa(
     bundled = _TOOLS / "freesasa" / "bin" / "freesasa.exe"
     executable = bundled if os.name == "nt" and bundled.is_file() else "freesasa"
     output = subprocess.run(
-        [executable, "--lee-richards", f"--probe-radius={sasa_probe_radius}", f"--resolution={sasa_resolution}",
-         "--radii=protor", "--format=rsa", "--cif", cif_path],
+        [executable, "--lee-richards", "--n-threads=1", f"--probe-radius={sasa_probe_radius}",
+         f"--resolution={sasa_resolution}", "--radii=protor", "--format=rsa", "--cif", cif_path],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
     ).stdout
     lines = output.splitlines()
