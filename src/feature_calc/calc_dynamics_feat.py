@@ -1,4 +1,4 @@
-"""Compute GNM and ANM features D01-D04 for Calpha nodes in the wild-type target chain."""
+"""Compute GNM and ANM features D01-D04 for target sites in the wild-type assembly."""
 
 from pathlib import Path
 
@@ -8,7 +8,7 @@ import numpy as np
 from scipy.linalg import eigh
 
 from src.utils.mutations import MutationInput, read_mutations
-from src.utils.struct_chains import ChainSequence, mapped_residues, read_chains
+from src.utils.struct_chains import ChainSequence, mapped_residues, read_protein_chains
 
 try:
     import prody
@@ -50,7 +50,7 @@ def _node_features(
     """Compute GNM and ANM features from all nonzero modes on the same wild-type Calpha nodes.
 
     Args:
-        coords: Calpha coordinates in angstroms, in target-chain residue order.
+        coords: Calpha coordinates in angstroms, with target nodes followed by partner nodes.
         gnm_cutoff: GNM contact distance cutoff in angstroms.
         gnm_gamma: GNM spring constant.
         anm_cutoff: ANM contact distance cutoff in angstroms.
@@ -67,7 +67,7 @@ def _node_features(
     if prody is None or n < 2 or not np.isfinite(coords).all():
         return values
 
-    atoms = prody.AtomGroup("WT A")
+    atoms = prody.AtomGroup("WT assembly")
     atoms.setCoords(coords)
     try:
         gnm = prody.GNM()
@@ -104,14 +104,15 @@ class DynamicsEncoder:
     """Add wild-type target-chain dynamics features to mutations in input order.
 
     Substitutions at the same reference position share feature values. Both models
-    and their whole-chain normalizations use all observed target-chain Calpha atoms.
+    and their normalizations use all observed Calpha atoms in the selected chains.
 
     Attributes:
         mutations: Mutation records that receive D01-D04 during encoding.
         pdb_path: Wild-type structure path, or None if unavailable.
         mapping: Target sequence and its author residue identifiers.
         chain_a: Author ID of the target chain.
-        model_options: GNM and ANM parameters used to score the chain.
+        chain_b: Optional author ID or ordered tuple of partner IDs.
+        model_options: GNM and ANM parameters used to score the selected assembly.
     """
 
     def __init__(
@@ -121,6 +122,7 @@ class DynamicsEncoder:
         mapping: ChainSequence,
         *,
         chain_a: str | None = None,
+        chain_b: str | tuple[str, ...] | None = None,
         gnm_cutoff: float = 7.0,
         gnm_gamma: float = 1.0,
         anm_cutoff: float = 15.0,
@@ -134,6 +136,7 @@ class DynamicsEncoder:
             pdb_path: Wild-type PDB or mmCIF file. Only the first model is used.
             mapping: Query sequence and its author residue identifiers.
             chain_a: Author chain ID of the target chain carrying the mutations.
+            chain_b: Optional partner ID or tuple of partner IDs for the elastic network.
             gnm_cutoff: GNM contact distance cutoff in angstroms.
             gnm_gamma: GNM spring constant.
             anm_cutoff: ANM contact distance cutoff in angstroms.
@@ -149,6 +152,7 @@ class DynamicsEncoder:
         if chain_a is not None and chain_a != mapping.chain_id:
             raise ValueError("The target chain must match the sequence mapping")
         self.chain_a = mapping.chain_id
+        self.chain_b = chain_b if chain_b != self.chain_a else None
         self.model_options = dict(
             gnm_cutoff=gnm_cutoff, gnm_gamma=gnm_gamma, anm_cutoff=anm_cutoff,
             anm_gamma=anm_gamma, zero_mode_tolerance=zero_mode_tolerance,
@@ -156,7 +160,7 @@ class DynamicsEncoder:
         self.mutations = read_mutations(records, target=mapping)
 
     def _site_features(self) -> dict:
-        """Map whole-chain feature values to the requested reference positions.
+        """Map assembly-wide feature values to the requested target positions.
 
         Returns:
             D01-D04 feature dictionaries keyed by (reference position, wild-type residue).
@@ -164,7 +168,9 @@ class DynamicsEncoder:
         if self.pdb_path is None:
             return {}
         try:
-            target, _ = read_chains(self.pdb_path, self.chain_a, None)
+            partners = (self.chain_b,) if isinstance(self.chain_b, str) else self.chain_b or ()
+            chain_ids = tuple(dict.fromkeys((self.chain_a, *partners)))
+            target, *partner_chains = read_protein_chains(self.pdb_path, chain_ids)
             mapped = mapped_residues(self.mapping, target)
         except (OSError, PDBException, ValueError, KeyError, StopIteration):
             return {}
@@ -180,6 +186,7 @@ class DynamicsEncoder:
                 positions[pos, wt] = node_indices[residue.id]
         if not positions:
             return {}
+        nodes.extend(residue for chain in partner_chains for residue in chain if "CA" in residue)
         values = _node_features(np.array([residue["CA"].coord for residue in nodes]), **self.model_options)
         return {site: dict(zip(_FEATURES, values[i])) for site, i in positions.items()}
 

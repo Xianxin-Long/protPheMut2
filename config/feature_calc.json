@@ -5,7 +5,6 @@
     "interface_reliable": true
   },
   "evolution": {
-    "paired_construct": null,
     "msa_min_coverage": 0.5,
     "dca": {
       "lambda_h": 0.01,

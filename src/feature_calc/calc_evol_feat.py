@@ -291,53 +291,43 @@ class MSAEncoder:
 
 @dataclasses.dataclass(frozen=True)
 class PairedConstruct:
-    """Register both query sequences and the partner interval used for E04.
+    """Register the two complete query sequences used for E04.
 
     Attributes:
         reference_a: Expected ungapped target query, in analysis order.
-        reference_b: Full partner reference or its registered construct sequence.
-        b_start: First full-reference residue of the partner construct (inclusive).
-        b_end: Last full-reference residue of the partner construct (inclusive).
+        reference_b: Expected ungapped partner query, in analysis order.
         a_positions: Full coordinates of reference_a, if not numbered from one.
         b_positions: Full coordinates of reference_b, if supplied explicitly.
-            A reference exactly spanning the construct starts at b_start.
-            Otherwise the full partner reference starts at one.
+            By default each chain is numbered from one.
     """
 
     reference_a: str
     reference_b: str
-    b_start: int
-    b_end: int
+    _: dataclasses.KW_ONLY
     a_positions: Sequence[int] | None = None
     b_positions: Sequence[int] | None = None
 
     def prepare(self, msa: EncodedMSA) -> EncodedMSA | None:
-        """Check both queries and crop B before row selection, weighting and fitting.
+        """Check both queries and map every supplied column to reference coordinates.
 
         Args:
             msa: Paired alignment with both chain blocks and the query first.
-                B may contain the registered reference or the exact construct.
 
         Returns:
-            An alignment with all original rows, all A columns and the registered
-            B columns in full-reference coordinates. A mismatched query, range
-            or supplied column map gives None.
+            The full input alignment with registered coordinates. A mismatched
+            query or supplied column map gives None.
         """
         if not msa.has_chain_layout(2) or not len(msa.encoded_msa):
             return None
-        origin_b = self.b_start if len(self.reference_b) == self.b_end - self.b_start + 1 else 1
         sites_a = (np.arange(1, len(self.reference_a) + 1) if self.a_positions is None
                    else np.asarray(self.a_positions))
-        sites_b = (np.arange(origin_b, origin_b + len(self.reference_b)) if self.b_positions is None
+        sites_b = (np.arange(1, len(self.reference_b) + 1) if self.b_positions is None
                    else np.asarray(self.b_positions))
         for sites, sequence in ((sites_a, self.reference_a), (sites_b, self.reference_b)):
             if (sites.shape != (len(sequence),) or not sites.size
                     or not np.issubdtype(sites.dtype, np.integer)
                     or sites[0] < 1 or np.any(sites[1:] <= sites[:-1])):
                 return None
-        first, stop = np.searchsorted(sites_b, [self.b_start, self.b_end + 1])
-        if first >= stop or sites_b[first] != self.b_start or sites_b[stop - 1] != self.b_end:
-            return None
 
         boundary = msa.chain_slices[0][1]
         query = msa.encoded_msa[0]
@@ -350,29 +340,15 @@ class PairedConstruct:
             return None
         if letters[:boundary].replace("-", "") != self.reference_a:
             return None
-        query_b = letters[boundary:].replace("-", "")
-        if query_b != self.reference_b:
-            if query_b != self.reference_b[first:stop]:
-                return None
-            sites_b = sites_b[first:stop]
+        if letters[boundary:].replace("-", "") != self.reference_b:
+            return None
         positions = np.zeros(len(query), dtype=int)
         positions[:boundary][query[:boundary] != 20] = sites_a
         positions[boundary:][query[boundary:] != 20] = sites_b
         if msa.reference_positions is not None and not np.array_equal(msa.reference_positions, positions):
             return None
 
-        # Preserve query-gap columns inside the construct, but keep flanking
-        # residues out of both sequence weighting and the fitted model.
-        b_map = positions[boundary:]
-        left = int(np.flatnonzero(b_map == self.b_start)[0]) + boundary
-        right = int(np.flatnonzero(b_map == self.b_end)[0]) + boundary + 1
-        columns = np.r_[0:boundary, left:right]
-        return dataclasses.replace(
-            msa, encoded_msa=msa.encoded_msa[:, columns],
-            chain_slices=((0, boundary), (boundary, len(columns))),
-            reference_positions=positions[columns],
-            aligned_query=letters[:boundary] + letters[left:right],
-        )
+        return dataclasses.replace(msa, reference_positions=positions, aligned_query=letters)
 
 
 def _mutation_columns(msa: EncodedMSA, positions: np.ndarray) -> dict[tuple[int, str], int]:
@@ -405,7 +381,7 @@ class EvolEncoder:
         msa: Independent target alignment used for E01-E03, if available.
         is_complex: Whether the paired E04 calculation is enabled.
         paired_msa: Target-partner alignment for E04, if available.
-        paired_construct: Registered query sequences and partner interval.
+        paired_construct: Registered full query sequences and their coordinates.
         num_thread: Number of threads per IQ-TREE or plmc fit.
         dca_settings: Parameters for intrachain and cross-chain DCA fits.
     """
@@ -431,7 +407,7 @@ class EvolEncoder:
                 A declared paired alignment here supplies only the E04 branch.
             is_complex: Enable the E04 branch for a complex.
             paired_msa: A|B alignment for E04, in its own reference coordinates.
-            paired_construct: Registered reference queries and full partner interval.
+            paired_construct: Registered reference queries for both chains.
                 Omit when no construct is available; E04 will be missing.
             num_thread: Number of threads per IQ-TREE or plmc fit.
             dca_settings: Fit and quality settings for the two independent models.
@@ -481,7 +457,7 @@ class EvolEncoder:
             msa_min_coverage: Minimum standard-residue fraction for target rows.
             reference_positions: Optional full-reference position for each target
                 column, using zero for query gaps.
-            paired_construct: Expected query sequences and partner interval.
+            paired_construct: Expected full query sequences and their coordinates.
             num_thread: Number of threads per IQ-TREE or plmc fit.
             dca_settings: Sequence weighting, fit, and quality parameters.
             alpha: Legacy keyword. Potts substitution scores use the DCA settings.

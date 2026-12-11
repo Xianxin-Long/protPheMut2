@@ -126,7 +126,7 @@ def run_ml(dataset: Path, output_dir: Path, *, config: dict) -> None:
         raise ValueError("evaluation.n_points must be at least 2 for the ROC grid.")
 
     frame = _read_dataset(dataset)
-    X, groups = encode_features(frame)
+    X, _ = encode_features(frame)
     label_encoder = LabelEncoder().fit(frame["label"])
     y = label_encoder.transform(frame["label"])
     defaults = config["source_defaults"]
@@ -147,7 +147,7 @@ def run_ml(dataset: Path, output_dir: Path, *, config: dict) -> None:
             estimators = []
             for name, fit in TRAINERS:
                 tuned = fit(
-                    split.cv_splits, X_train, y_train, feature_groups=groups,
+                    split.cv_splits, X_train, y_train,
                     source_defaults=defaults, **config["tuning"],
                 )
                 # Stacking refits each estimator. Keep only its chosen parameters here.

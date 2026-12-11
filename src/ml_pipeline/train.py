@@ -1,7 +1,6 @@
-"""Tune four classifiers with fold-local grouped RFE and stack their OOF probabilities."""
+"""Tune four classifiers and stack their OOF probabilities."""
 
-from collections.abc import Callable, Iterable, Sequence
-from numbers import Integral
+from collections.abc import Callable, Iterable
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -16,9 +15,7 @@ from sklearn import metrics
 from sklearn import pipeline
 from sklearn import preprocessing
 from sklearn import svm
-from sklearn.feature_selection import SelectorMixin
-from sklearn.utils.multiclass import check_classification_targets
-from sklearn.utils.validation import check_is_fitted, validate_data
+from sklearn.utils.validation import check_is_fitted
 import xgboost
 
 from src.utils.project_config import load_config
@@ -39,144 +36,12 @@ def _source_defaults(settings: dict | None) -> dict:
     return load_config("ml")["source_defaults"] if settings is None else settings
 
 
-def resolve_feature_groups(n_columns, feature_groups):
-    """Resolve one logical feature name per numeric input column.
+def _make_pipeline(estimator, *, standardize: bool = False):
+    """Build a pipeline for fold-local imputation and optional standardization.
 
     Args:
-        n_columns: Number of columns in the feature matrix.
-        feature_groups: Group names in column order. None assigns each column
-            its own group.
-
-    Returns:
-        A tuple of group names aligned with the input columns.
-
-    Raises:
-        ValueError: If there are no columns or the supplied groups do not
-            provide one nonempty name per column.
-    """
-    if n_columns < 1:
-        raise ValueError("RFE requires at least one feature column.")
-    if feature_groups is None:
-        return tuple(f"x{i}" for i in range(n_columns))
-    if isinstance(feature_groups, str):
-        raise ValueError("Pass a sequence of group names, one per encoded column.")
-    groups = tuple(feature_groups)
-    if len(groups) != n_columns or any(not isinstance(g, str) or not g for g in groups):
-        raise ValueError("feature_groups must contain one nonempty group name per encoded column.")
-    return groups
-
-
-class GroupedRFE(SelectorMixin, base.BaseEstimator):
-    """Select logical features while keeping all encoded columns of each group.
-
-    `feature_groups` names one group per input column in matrix order. For
-    example, all four one-hot columns for secondary structure share "S02".
-    The input must already be imputed. Groups that are constant on the fitting
-    rows are ineligible. When fewer groups vary than requested, all varying
-    groups are retained.
-
-    At each elimination step, fit an L2 logistic regression on standardized
-    columns. Sum squared coefficients across classes and average across the
-    encoded columns of a group. Remove the group with the lowest score, using
-    input group order to break ties. The returned columns keep their original
-    values and order.
-
-    Attributes:
-        selected_groups_: Names of the groups retained after fitting.
-        support_: Boolean mask selecting the retained input columns.
-        ranking_: Group rank for each encoded column. Retained groups rank
-            first and constant groups receive the largest rank.
-    """
-
-    def __init__(
-        self, n_groups_to_select: int, feature_groups: tuple[str, ...], *,
-        C: float = 1.0, max_iter: int = 2000,
-    ):
-        """Configure group selection and the logistic regression used for ranking.
-
-        Args:
-            n_groups_to_select: Target number of varying feature groups to retain.
-            feature_groups: Group name for each encoded column in input order.
-            C: Inverse regularization strength of the ranking model.
-            max_iter: Maximum solver iterations per ranking fit.
-        """
-        self.C = C
-        self.max_iter = max_iter
-        self.n_groups_to_select = n_groups_to_select
-        self.feature_groups = feature_groups
-
-    def fit(self, X, y):
-        """Learn a group mask from this fitting subset's features and labels.
-
-        Args:
-            X: Imputed training matrix with one column per feature-group entry.
-            y: Class label for each training row.
-
-        Returns:
-            This selector with its selected groups, column mask, and ranks.
-
-        Raises:
-            ValueError: If the target group count or group names are invalid,
-                no group varies, or the labels do not represent at least two
-                classes.
-        """
-        if (isinstance(self.n_groups_to_select, bool)
-                or not isinstance(self.n_groups_to_select, Integral)
-                or self.n_groups_to_select < 1):
-            raise ValueError("n_groups_to_select must be a positive integer.")
-        if y is None:
-            raise ValueError("GroupedRFE requires class labels.")
-        X, y = validate_data(self, X, y, dtype=np.float64)
-        check_classification_targets(y)
-        if np.unique(y).size < 2:
-            raise ValueError("GroupedRFE requires at least two classes.")
-
-        groups = np.asarray(resolve_feature_groups(X.shape[1], self.feature_groups))
-        varying = np.any(X != X[0], axis=0)
-        active = [name for name in dict.fromkeys(groups) if varying[groups == name].any()]
-        if not active:
-            raise ValueError("GroupedRFE found no varying feature group on the fitting rows.")
-
-        target = min(self.n_groups_to_select, len(active))
-        ranking = np.full(X.shape[1], len(active) - target + 2, dtype=int)
-        standardized = preprocessing.StandardScaler().fit_transform(X)
-        while len(active) > target:
-            mask = np.isin(groups, active)
-            current_groups = groups[mask]
-            ranker = linear_model.LogisticRegression(C=self.C, solver="lbfgs", max_iter=self.max_iter)
-            ranker.fit(standardized[:, mask], y)
-            column_scores = np.square(ranker.coef_).sum(axis=0)
-            scores = [column_scores[current_groups == name].mean() for name in active]
-            weakest = active.pop(int(np.argmin(scores)))
-            ranking[groups == weakest] = len(active) - target + 2
-
-        self.selected_groups_ = tuple(active)
-        self.support_ = np.isin(groups, active)
-        ranking[self.support_] = 1
-        self.ranking_ = ranking
-        return self
-
-    def _get_support_mask(self):
-        """Return the mask learned during feature elimination.
-
-        Returns:
-            A boolean array with one entry per input column. True marks a
-            column whose group was retained.
-
-        Raises:
-            NotFittedError: If the selector has not been fitted.
-        """
-        check_is_fitted(self, "support_")
-        return self.support_
-
-
-def _make_pipeline(estimator, selector: GroupedRFE, *, standardize: bool = False):
-    """Build a pipeline for fold-local imputation and grouped feature selection.
-
-    Args:
-        estimator: Classifier to fit on the retained columns.
-        selector: Grouped feature selector to fit after median imputation.
-        standardize: Whether to scale the retained columns before classification.
+        estimator: Classifier to fit on the preprocessed columns.
+        standardize: Whether to scale the imputed columns before classification.
 
     Returns:
         An unfitted scikit-learn pipeline containing the preprocessing steps
@@ -184,7 +49,6 @@ def _make_pipeline(estimator, selector: GroupedRFE, *, standardize: bool = False
     """
     steps = [
         ("simpleimputer", impute.SimpleImputer(strategy="median", keep_empty_features=True)),
-        ("rfe", selector),
     ]
     if standardize:
         steps.append(("standardscaler", preprocessing.StandardScaler()))
@@ -198,15 +62,13 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
     Attributes:
         calibrator_: Fitted classifier that converts SVM scores to probabilities.
         classes_: Class labels in the order of the probability columns.
-        selected_groups_: Feature groups retained by the full-data SVM fit.
     """
 
     __metadata_request__fit = {"fold_membership": True}
 
     def __init__(
         self, C: float = 1.0, gamma: str | float = "scale", random_state: int = 42,
-        *, feature_groups: Sequence[str] | None = None, n_groups_to_select: int | None = None,
-        calibration_folds: int = 2, calibration_n_jobs: int = 1, rfe_settings: dict | None = None,
+        *, calibration_folds: int = 2, calibration_n_jobs: int = 1,
     ):
         """Set the RBF-SVM hyperparameters used for each fit.
 
@@ -214,20 +76,14 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
             C: Inverse regularization strength of the SVM.
             gamma: RBF kernel coefficient or a gamma selection mode supported by SVC.
             random_state: Seed for this fitting subset's calibration folds.
-            feature_groups: Logical group ID for each encoded input column.
-            n_groups_to_select: RFE target. A standalone untuned SVM uses half the groups.
             calibration_folds: Number of stratified folds for sigmoid calibration.
             calibration_n_jobs: Number of parallel calibration jobs.
-            rfe_settings: Parameters for the fold-local RFE ranking model.
         """
         self.C = C
         self.gamma = gamma
         self.random_state = random_state
-        self.feature_groups = feature_groups
-        self.n_groups_to_select = n_groups_to_select
         self.calibration_folds = calibration_folds
         self.calibration_n_jobs = calibration_n_jobs
-        self.rfe_settings = rfe_settings
 
     def fit(self, X, y, *, fold_membership=None):
         """Calibrate from stratified out-of-fold scores on the supplied rows.
@@ -249,23 +105,16 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
             if held_out.size:
                 seed += int(held_out[0]) + 1
         folds = calibration_split(y, seed, n_splits=self.calibration_folds)
-        groups = resolve_feature_groups(np.shape(X)[1], self.feature_groups)
-        keep = self.n_groups_to_select
-        if keep is None:
-            keep = max(1, len(set(groups)) // 2)
-        selector = GroupedRFE(keep, groups, **(self.rfe_settings or {}))
         # In sklearn 1.9 the default disables SVC's deprecated internal calibrator.
         raw_svm = _make_pipeline(svm.SVC(
             C=self.C, gamma=self.gamma, kernel="rbf",
             decision_function_shape="ovr",
-        ), selector, standardize=True)
+        ), standardize=True)
         self.calibrator_ = calibration.CalibratedClassifierCV(
             estimator=raw_svm, method="sigmoid", cv=folds,
             ensemble=False, n_jobs=self.calibration_n_jobs,
         ).fit(X, y)
         self.classes_ = self.calibrator_.classes_
-        full_fit = self.calibrator_.calibrated_classifiers_[0].estimator
-        self.selected_groups_ = full_fit.named_steps["rfe"].selected_groups_
         return self
 
     def predict_proba(self, X):
@@ -395,8 +244,6 @@ def _tune_and_refit(
     make_model: Callable,
     n_trials: int,
     *,
-    feature_groups: Sequence[str] | None,
-    rfe_counts: Sequence[int] | None,
     random_state: int,
     source_defaults: dict,
 ):
@@ -407,36 +254,25 @@ def _tune_and_refit(
         X_train: Numeric feature matrix for the complete training set.
         y_train: Integer class labels in row order, indexed by probability column.
         suggest_params: Function mapping an Optuna trial to candidate parameters.
-        make_model: Function taking classifier parameters, a fold number (zero for
-            the full refit), and a fresh group selector.
+        make_model: Function taking classifier parameters and a fold number (zero for the full refit).
         n_trials: Number of Optuna trials to run.
-        feature_groups: One logical ID per column. Unlabelled columns are separate groups.
-        rfe_counts: Optional search grid of retained group counts.
         random_state: Reproducible sampling seed for this study.
-        source_defaults: ML settings for Optuna and the RFE ranking model.
+        source_defaults: ML settings for Optuna.
 
     Returns:
         A model fitted on the full training set with the selected parameters.
 
     Raises:
-        ValueError: If the training matrix and labels do not align, feature
-            groups or candidate counts are invalid, the supplied folds do not
-            partition the rows, or no trial completes.
+        ValueError: If the training matrix has no columns, the labels do not align,
+            the supplied folds do not partition the rows, or no trial completes.
     """
     X_train, y_train = np.asarray(X_train), np.asarray(y_train)
     if X_train.ndim != 2 or y_train.shape != (len(X_train),):
         raise ValueError("Provide a 2D training matrix and one class label per row.")
-    groups = resolve_feature_groups(X_train.shape[1], feature_groups)
-    upper = max(1, len(set(groups)) - 1)
-    counts = None if rfe_counts is None else tuple(rfe_counts)
-    if counts is not None:
-        if not counts or any(isinstance(k, bool) or not isinstance(k, Integral)
-                             or not 1 <= k <= upper for k in counts):
-            raise ValueError(f"rfe_counts must contain integers from 1 to {upper}.")
-        counts = tuple(dict.fromkeys(int(k) for k in counts))
+    if X_train.shape[1] == 0:
+        raise ValueError("Provide at least one training feature column.")
     splits = _prepare_cv_splits(cv_splits, len(y_train))
     tuning = source_defaults["tuning"]
-    rfe_settings = source_defaults["rfe"]
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(
@@ -455,14 +291,10 @@ def _tune_and_refit(
             Mean fold Brier loss weighted by the number of validation samples.
         """
         params = suggest_params(trial)
-        if counts is None:
-            keep = trial.suggest_int("rfe_n_groups", 1, upper)
-        else:
-            keep = trial.suggest_categorical("rfe_n_groups", counts)
         fold_losses = []
         fold_sizes = []
         for fold, (fit_idx, val_idx) in enumerate(splits, start=1):
-            model = make_model(params, fold, GroupedRFE(keep, groups, **rfe_settings))
+            model = make_model(params, fold)
             model.fit(X_train[fit_idx], y_train[fit_idx])
             probabilities = model.predict_proba(X_train[val_idx])
             fold_losses.append(brier_loss(y_train[val_idx], probabilities))
@@ -474,9 +306,7 @@ def _tune_and_refit(
         catch=(ValueError, FloatingPointError),
     )
     best_trial = _select_best_trial(study, tuning["loss_tie_tolerance"])
-    params = dict(best_trial.params)
-    keep = params.pop("rfe_n_groups")
-    model = make_model(params, 0, GroupedRFE(keep, groups, **rfe_settings))
+    model = make_model(best_trial.params, 0)
     model.fit(X_train, y_train)
     return model
 
@@ -488,8 +318,6 @@ def train_elastic_net(
     n_trials: int = 50,
     *,
     random_state: int = 42,
-    feature_groups: Sequence[str] | None = None,
-    rfe_counts: Sequence[int] | None = None,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
     """Tune Elastic Net logistic regression and refit on all training rows.
@@ -499,9 +327,7 @@ def train_elastic_net(
         X_train: Numeric training features; NaN is imputed within each fit.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
-        random_state: Seed for the joint search and classifier.
-        feature_groups: Logical ID per numeric column, as returned by encode_features.
-        rfe_counts: Candidate numbers of logical features to retain.
+        random_state: Seed for the hyperparameter search and classifier.
         source_defaults: Optional source_defaults section from the ML configuration.
 
     Returns:
@@ -524,17 +350,15 @@ def train_elastic_net(
             "l1_ratio": trial.suggest_float("l1_ratio", *options["l1_ratio_range"]),
         }
 
-    def make_model(params: dict, fold: int, selector: GroupedRFE) -> pipeline.Pipeline:
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
         """Build an Elastic Net logistic regression pipeline.
 
         Args:
             params: Regularization parameters for logistic regression.
             fold: Fold number supplied by the tuning routine and unused here.
-            selector: Grouped feature selector to fit before standardization.
 
         Returns:
-            An unfitted pipeline with median imputation, group selection,
-            standardization, and logistic regression.
+            An unfitted pipeline with median imputation, standardization, and logistic regression.
         """
         del fold
         # sklearn < 1.8 also requires an explicit Elastic Net penalty.
@@ -543,12 +367,11 @@ def train_elastic_net(
             legacy["penalty"] = "elasticnet"
         return _make_pipeline(linear_model.LogisticRegression(
             **params, **legacy, solver="saga", max_iter=options["max_iter"], random_state=random_state,
-        ), selector, standardize=True)
+        ), standardize=True)
 
     return _tune_and_refit(
         cv_splits, X_train, y_train, suggest_params, make_model, n_trials,
-        feature_groups=feature_groups, rfe_counts=rfe_counts, random_state=random_state,
-        source_defaults=source_defaults,
+        random_state=random_state, source_defaults=source_defaults,
     )
 
 
@@ -559,8 +382,6 @@ def train_rbf_svm(
     n_trials: int = 50,
     *,
     random_state: int = 42,
-    feature_groups: Sequence[str] | None = None,
-    rfe_counts: Sequence[int] | None = None,
     source_defaults: dict | None = None,
 ) -> StratifiedCalibratedSVM:
     """Tune RBF-SVM with training-only stratified sigmoid calibration.
@@ -571,8 +392,6 @@ def train_rbf_svm(
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
         random_state: Split seed used to derive each fitting scope's calibration seed.
-        feature_groups: Logical ID per numeric column, as returned by encode_features.
-        rfe_counts: Candidate numbers of logical features to retain.
         source_defaults: Optional source_defaults section from the ML configuration.
 
     Returns:
@@ -596,29 +415,25 @@ def train_rbf_svm(
             "gamma": trial.suggest_categorical("gamma", options["gamma_choices"]),
         }
 
-    def make_model(params: dict, fold: int, selector: GroupedRFE) -> StratifiedCalibratedSVM:
+    def make_model(params: dict, fold: int) -> StratifiedCalibratedSVM:
         """Build an SVM with a deterministic calibration seed for the given fold.
 
         Args:
             params: Regularization and RBF kernel settings for the SVM.
             fold: One-based CV fold number or zero for the full training set.
-            selector: Selector supplying the group IDs and target group count
-                used in each calibration fit.
 
         Returns:
             A fresh calibrated classifier with the candidate hyperparameters.
         """
         return StratifiedCalibratedSVM(
             **params, random_state=calibration_seed(random_state, fold),
-            feature_groups=selector.feature_groups, n_groups_to_select=selector.n_groups_to_select,
             calibration_folds=source_defaults["data_split"]["calibration_folds"],
-            calibration_n_jobs=options["calibration_n_jobs"], rfe_settings=source_defaults["rfe"],
+            calibration_n_jobs=options["calibration_n_jobs"],
         )
 
     return _tune_and_refit(
         cv_splits, X_train, y_train, suggest_params, make_model, n_trials,
-        feature_groups=feature_groups, rfe_counts=rfe_counts, random_state=random_state,
-        source_defaults=source_defaults,
+        random_state=random_state, source_defaults=source_defaults,
     )
 
 
@@ -629,8 +444,6 @@ def train_extra_trees(
     n_trials: int = 50,
     *,
     random_state: int = 42,
-    feature_groups: Sequence[str] | None = None,
-    rfe_counts: Sequence[int] | None = None,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
     """Tune ExtraTrees with fold-local median imputation, then refit.
@@ -640,9 +453,7 @@ def train_extra_trees(
         X_train: Numeric training features, allowing NaN.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
-        random_state: Seed for the joint search and classifier.
-        feature_groups: Logical ID per numeric column, as returned by encode_features.
-        rfe_counts: Candidate numbers of logical features to retain.
+        random_state: Seed for the hyperparameter search and classifier.
         source_defaults: Optional source_defaults section from the ML configuration.
 
     Returns:
@@ -668,27 +479,25 @@ def train_extra_trees(
             "max_depth": trial.suggest_categorical("max_depth", options["max_depth_choices"]),
         }
 
-    def make_model(params: dict, fold: int, selector: GroupedRFE) -> pipeline.Pipeline:
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
         """Build a pipeline with extremely randomized trees.
 
         Args:
             params: Tree structure settings for ExtraTreesClassifier.
             fold: Fold number supplied by the tuning routine and unused here.
-            selector: Grouped feature selector applied after median imputation.
 
         Returns:
-            An unfitted imputation, group selection, and Extra Trees pipeline.
+            An unfitted pipeline with median imputation and Extra Trees.
         """
         del fold
         return _make_pipeline(ensemble.ExtraTreesClassifier(
             **params, n_estimators=options["n_estimators"],
             class_weight=None, n_jobs=options["n_jobs"], random_state=random_state,
-        ), selector)
+        ))
 
     return _tune_and_refit(
         cv_splits, X_train, y_train, suggest_params, make_model, n_trials,
-        feature_groups=feature_groups, rfe_counts=rfe_counts, random_state=random_state,
-        source_defaults=source_defaults,
+        random_state=random_state, source_defaults=source_defaults,
     )
 
 
@@ -699,8 +508,6 @@ def train_xgboost(
     n_trials: int = 50,
     *,
     random_state: int = 42,
-    feature_groups: Sequence[str] | None = None,
-    rfe_counts: Sequence[int] | None = None,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
     """Tune binary/multiclass XGBoost without early stopping, then refit.
@@ -710,9 +517,7 @@ def train_xgboost(
         X_train: Numeric training features, allowing NaN.
         y_train: Integer labels 0..K-1 in the predefined class order.
         n_trials: Number of Optuna attempts, defaulting to 50.
-        random_state: Seed for the joint search and classifier.
-        feature_groups: Logical ID per numeric column, as returned by encode_features.
-        rfe_counts: Candidate numbers of logical features to retain.
+        random_state: Seed for the hyperparameter search and classifier.
         source_defaults: Optional source_defaults section from the ML configuration.
 
     Returns:
@@ -749,16 +554,15 @@ def train_xgboost(
             ),
         }
 
-    def make_model(params: dict, fold: int, selector: GroupedRFE) -> pipeline.Pipeline:
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
         """Build an XGBoost pipeline for the training set's number of classes.
 
         Args:
             params: Candidate hyperparameters for XGBClassifier.
             fold: Fold number supplied by the tuning routine and unused here.
-            selector: Grouped feature selector applied after median imputation.
 
         Returns:
-            An unfitted imputation, group selection, and XGBoost pipeline.
+            An unfitted pipeline with median imputation and XGBoost.
         """
         del fold
         objective_params = {"objective": "binary:logistic"}
@@ -770,12 +574,11 @@ def train_xgboost(
             **params, **objective_params, subsample=options["subsample"],
             colsample_bytree=options["colsample_bytree"], reg_alpha=options["reg_alpha"],
             n_jobs=options["n_jobs"], random_state=random_state,
-        ), selector)
+        ))
 
     return _tune_and_refit(
         cv_splits, X_train, y_train, suggest_params, make_model, n_trials,
-        feature_groups=feature_groups, rfe_counts=rfe_counts, random_state=random_state,
-        source_defaults=source_defaults,
+        random_state=random_state, source_defaults=source_defaults,
     )
 
 

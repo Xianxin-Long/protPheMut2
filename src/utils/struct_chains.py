@@ -489,6 +489,26 @@ def _protein_chain(model: Model, source_id: str | None, output_id: str) -> Chain
     return chain
 
 
+def read_protein_chains(path: Path, chain_ids: tuple[str, ...]) -> tuple[Chain, ...]:
+    """Read selected heavy-atom chains in request order at the input precision."""
+    is_cif = path.suffix.lower() in {".cif", ".mmcif"}
+    model = _first_model(path)
+    chains = tuple(_protein_chain(model, chain_id, chain_id) for chain_id in chain_ids)
+    # Biopython parses coordinates as float32. Recover the file precision
+    # before applying the inclusive contact threshold or exporting to tools.
+    if is_cif:
+        cif = MMCIF2Dict(path)
+        coordinates = np.array([cif[f"_atom_site.Cartn_{axis}"] for axis in "xyz"], dtype=float).T
+        by_atom = dict(zip(cif["_atom_site.id"], coordinates))
+    for chain in chains:
+        for atom in chain.get_atoms():
+            if is_cif:
+                atom.set_coord(by_atom[str(atom.serial_number)])
+            else:
+                atom.set_coord(np.round(atom.coord.astype(float), 3))
+    return chains
+
+
 def read_chains(path: Path, chain_a: str, chain_b: str | None) -> tuple[Chain, Chain]:
     """Read target and partner chains from the first model of a selected assembly.
 
@@ -501,20 +521,8 @@ def read_chains(path: Path, chain_a: str, chain_b: str | None) -> tuple[Chain, C
         The target and partner chains, renamed A and B, with heavy-atom
         coordinates at the precision of the input file. A missing chain is empty.
     """
-    is_cif = path.suffix.lower() in {".cif", ".mmcif"}
-    parser = MMCIFParser(QUIET=True) if is_cif else PDBParser(QUIET=True)
-    model = next(parser.get_structure("wt", path).get_models())
-    target, partner = _protein_chain(model, chain_a, "A"), _protein_chain(model, chain_b, "B")
-    # Biopython parses coordinates as float32. Recover the file precision
-    # before applying the inclusive contact threshold or exporting to tools.
-    if is_cif:
-        cif = MMCIF2Dict(path)
-        coordinates = np.array([cif[f"_atom_site.Cartn_{axis}"] for axis in "xyz"], dtype=float).T
-        by_atom = dict(zip(cif["_atom_site.id"], coordinates))
-    for chain in (target, partner):
-        for atom in chain.get_atoms():
-            if is_cif:
-                atom.set_coord(by_atom[str(atom.serial_number)])
-            else:
-                atom.set_coord(np.round(atom.coord.astype(float), 3))
+    ids = (chain_a,) if chain_b is None else (chain_a, chain_b)
+    target, *others = read_protein_chains(path, ids)
+    partner = others[0] if others else Chain("B")
+    target.id, partner.id = "A", "B"
     return target, partner

@@ -1,6 +1,7 @@
 """Generate mutation features from a PDB or mmCIF assembly and a labeled mutation list."""
 
 import argparse
+import logging
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(_ROOT))
 
-from scripts.colabfold_runner import run_colabfold
+from scripts.colabfold_runner import _copy_atomic, run_colabfold
 from src.feature_calc.calc_biophys_feat import BiophysEncoder
 from src.feature_calc.calc_dynamics_feat import DynamicsEncoder
 from src.feature_calc.calc_energy_feat import EnergyEncoder
@@ -31,12 +32,10 @@ def _select_chains(available, target, partner):
     Args:
         available: Protein chain IDs from the first structure model.
         target: Author chain ID or 'auto' for the sole chain or chain A.
-        partner: Author chain ID, None, or 'auto' for the sole remaining chain.
+        partner: Author chain ID, None, or 'auto' for all remaining protein chains.
 
     Returns:
-        The target ID and requested partner ID. An automatic partner resolves
-        to None if only the target chain is present. An explicit partner ID
-        passes through for the caller to check.
+        The target ID and a tuple of selected partner IDs in model order.
 
     Raises:
         ValueError: If no chains are available, the target is absent, or an
@@ -53,12 +52,9 @@ def _select_chains(available, target, partner):
             raise ValueError(f"Select --target-chain from {available}")
     if target not in available:
         raise ValueError(f"Target chain {target!r} is absent. Available protein chains: {available}")
-    remaining = [chain for chain in available if chain != target]
     if partner == "auto":
-        if len(remaining) > 1:
-            raise ValueError(f"Select --partner-chain from {remaining}, or set chains.chain_b to null")
-        partner = next(iter(remaining), None)
-    return target, partner
+        return target, tuple(chain for chain in available if chain != target)
+    return target, (partner,) if partner in available and partner != target else ()
 
 
 def _method_options(options):
@@ -73,18 +69,19 @@ def _method_options(options):
     return {key: value for key, value in options.items() if key not in ("max_workers", "num_threads", "num_thread")}
 
 
-def _evolution_features(records, queries, config, num_thread=1):
+def _evolution_features(records, queries, config, num_thread=1, *, paired_output=None):
     """Search for wild-type alignments and score all evolutionary features.
 
-    For one selected partner, E04 uses all ColabFold paired rows. The default
-    construct covers both full query sequences.
+    For one selected partner, E04 uses the ColabFold paired rows and both
+    complete query sequences.
 
     Args:
         records: Parsed mutation records in input order.
-        queries: Target chain sequence followed by the optional partner chain.
+        queries: Target chain sequence followed by all selected partners.
         config: Feature configuration containing evolutionary settings and
             method defaults.
         num_thread: Thread count for each IQ-TREE or plmc fit.
+        paired_output: Destination for the joint A3M of all selected chains.
 
     Returns:
         Mutation records with E01 through E04 scores, in input order.
@@ -94,23 +91,20 @@ def _evolution_features(records, queries, config, num_thread=1):
     construct = None
     if len(queries) == 2:
         target, partner = queries
-        options = evolution.get("paired_construct")
-        if options is None:
-            construct = PairedConstruct(target.sequence, partner.sequence, b_start=1, b_end=len(partner.sequence))
-        else:
-            construct = PairedConstruct(**options)
+        construct = PairedConstruct(target.sequence, partner.sequence)
     dca = DCASettings(
         identity_threshold=defaults["identity_threshold"], **_method_options(defaults["dca"] | evolution["dca"]),
     )
     with TemporaryDirectory(prefix="dataset-msa-") as msa_dir:
         folder = Path(msa_dir)
         fasta = folder / "query.fasta"
-        fasta.write_text("".join(f">chain_{q.chain_id}\n{q.sequence}\n" for q in queries),
-                         encoding="ascii")
+        fasta.write_text(">assembly\n" + ":".join(q.sequence for q in queries) + "\n", encoding="ascii")
         result, = run_colabfold(fasta, folder, predict_structure=False)
-        paired = result["paired_a3m"] if construct is not None else None
+        paired = result["paired_a3m"] if len(queries) > 1 else None
+        if paired is not None and paired_output is not None:
+            _copy_atomic(paired, paired_output)
         evo = EvolEncoder.from_a3m(
-            records, result["unpaired_a3m"], paired, target_source="unpaired",
+            records, result["unpaired_a3m"], paired if construct is not None else None, target_source="unpaired",
             msa_min_coverage=evolution["msa_min_coverage"], expected_target_sequence=queries[0].sequence,
             num_thread=num_thread,
             paired_construct=construct, dca_settings=dca,
@@ -130,6 +124,7 @@ def generate_dataset(
         mutations: Two-column file of labels and substitutions in author
             residue numbering for the target chain.
         output: Destination CSV. Defaults to results/<structure stem>_features.csv.
+            Multichain selections also produce <CSV stem>_paired.a3m.
         config: Feature and chain settings. None loads config/feature_calc.json.
         num_thread: Worker count for the network and FoldX encoders and thread
             count for each IQ-TREE or plmc fit. Feature groups run in sequence.
@@ -150,14 +145,17 @@ def generate_dataset(
     config = load_config("feature_calc") if config is None else config
     chains = config["chains"].copy()
     available = protein_chain_ids(wt_structure)
-    chain_a, requested_partner = _select_chains(available, chains["chain_a"], chains["chain_b"])
-    target = read_chain_sequence(wt_structure, chain_a)
+    chain_a, partners = _select_chains(available, chains["chain_a"], chains["chain_b"])
+    queries = [read_chain_sequence(wt_structure, chain) for chain in (chain_a, *partners)]
+    target = queries[0]
     records = read_mutations(mutations, target=target)
-    partner = None
-    if requested_partner in available and requested_partner != chain_a:
-        partner = read_chain_sequence(wt_structure, requested_partner)
-    queries = [target, partner] if partner is not None else [target]
-    chains.update(chain_a=chain_a, chain_b=partner.chain_id if partner is not None else None)
+    chains.update(chain_a=chain_a, chain_b=partners[0] if len(partners) == 1 else None)
+    if len(partners) > 1:
+        logging.getLogger(__name__).warning(
+            "Using chains %s for dynamics and the joint paired MSA. Select one --partner-chain "
+            "for pair-specific S04-S06, G02 and E04; these columns will be missing.",
+            ", ".join((chain_a, *partners)),
+        )
     defaults = config["source_defaults"]
     struct = defaults["structure"]
     encoders = [
@@ -168,7 +166,7 @@ def generate_dataset(
             excluded_sequence_neighbors=struct["excluded_sequence_neighbors"],
             sasa_probe_radius=struct["sasa_probe_radius"], sasa_resolution=struct["sasa_resolution"],
         ),
-        DynamicsEncoder(records, wt_structure, target, chain_a=chains["chain_a"],
+        DynamicsEncoder(records, wt_structure, target, chain_a=chain_a, chain_b=partners,
                         **defaults["dynamics"]),
         NetworkEncoder(records, wt_structure, target, num_thread=num_thread,
                        **_method_options(defaults["network"])),
@@ -180,7 +178,10 @@ def generate_dataset(
     for encoder in encoders:
         encoder.encode()
         feature_groups.append(encoder.mutations)
-    feature_groups.append(_evolution_features(records, queries, config, num_thread=num_thread))
+    feature_groups.append(_evolution_features(
+        records, queries, config, num_thread=num_thread,
+        paired_output=output.with_name(f"{output.stem}_paired.a3m"),
+    ))
 
     rows = []
     for features in zip(*feature_groups, strict=True):
@@ -201,7 +202,8 @@ def main() -> None:
     parser.add_argument("mutations", type=Path, help="Two-column label and mutation file")
     parser.add_argument("-o", "--output", type=Path, help="Output CSV (default: results/<structure>_features.csv)")
     parser.add_argument("--target-chain", help="Author chain ID carrying the mutations")
-    parser.add_argument("--partner-chain", help="Author chain ID of the interaction partner")
+    parser.add_argument("--partner-chain", help="Author chain ID for pair-specific features. In auto mode, "
+                        "dynamics and the paired MSA include all protein chains.")
     parser.add_argument("--num-thread", "--num_thread", type=int, default=1,
                         help="Number of workers for network and FoldX, and threads per PLMC and IQ-TREE run (default: 1)")
     parser.add_argument("--config", type=Path, default=_ROOT / "config/feature_calc.json",
