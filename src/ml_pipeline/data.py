@@ -10,7 +10,7 @@ from sklearn import model_selection
 from src.utils.feature_schema import FEATURE_IDS
 
 
-HOLDOUT_SEEDS = (42, 43, 44, 45, 46)
+REPEAT_SEEDS = (42, 43, 44, 45, 46)
 _DSSP_STATES = ("helix", "strand", "coil", "missing")
 
 
@@ -64,33 +64,38 @@ def encode_features(
 
 @dataclass(frozen=True)
 class VariantSplit:
-    """Store one stratified holdout and its training-only CV folds.
+    """Store one outer fold and its training-only inner CV folds.
 
     Attributes:
-        split_id: One-based repeat number.
-        seed: Seed for the stratified holdout.
+        split_id: One-based outer split number across all repeats.
+        repeat: One-based repeat number.
+        outer_fold: One-based fold number within the repeat.
+        seed: Seed for this repeat's stratified outer folds.
         train_idx: Training row positions in the original input frame.
         test_idx: Held-out row positions in the original input frame.
         cv_splits: Fit and validation positions relative to train_idx.
     """
 
     split_id: int
+    repeat: int
+    outer_fold: int
     seed: int
     train_idx: np.ndarray
     test_idx: np.ndarray
     cv_splits: list[tuple[np.ndarray, np.ndarray]]
 
 
-def cv_seed(split_seed: int) -> int:
-    """Derive the inner CV seed from the holdout or deployment seed.
+def cv_seed(split_seed: int, outer_fold: int = 1) -> int:
+    """Derive the inner CV seed from the repeat and outer fold.
 
     Args:
-        split_seed: Seed identifying the outer training run.
+        split_seed: Seed identifying the repeat.
+        outer_fold: One-based outer fold number.
 
     Returns:
         Deterministic seed for the shared training CV.
     """
-    return split_seed * 100 + 1
+    return split_seed * 100 + outer_fold
 
 
 def calibration_seed(split_seed: int, fold: int = 0) -> int:
@@ -147,7 +152,7 @@ def calibration_split(labels, random_state: int, n_splits: int = 2) -> list[tupl
     return _stratified_folds(labels, random_state, n_splits)
 
 
-def stratified_cv_split(labels, random_state: int, n_splits: int = 3) -> list[tuple[np.ndarray, np.ndarray]]:
+def stratified_cv_split(labels, random_state: int, n_splits: int = 5) -> list[tuple[np.ndarray, np.ndarray]]:
     """Build stratified folds for tuning and out-of-fold predictions.
 
     Args:
@@ -164,22 +169,21 @@ def stratified_cv_split(labels, random_state: int, n_splits: int = 3) -> list[tu
     return _stratified_folds(labels, random_state, n_splits)
 
 
-def make_variant_split(
-    frame: pd.DataFrame, split_id: int, seed: int, *,
-    test_size: float = 0.2, inner_cv_folds: int = 3,
-) -> VariantSplit:
-    """Hold out a stratified test fraction and split the remaining rows for inner CV.
+def make_splits(
+    frame: pd.DataFrame, seeds: Sequence[int] = REPEAT_SEEDS, *,
+    outer_cv_folds: int = 5, inner_cv_folds: int = 5,
+) -> list[VariantSplit]:
+    """Build repeated stratified outer folds with training-only inner folds.
 
     Args:
         frame: Sample table with a nonmissing class label in each row.
-        split_id: One-based repeat number assigned to the result.
-        seed: Seed for the holdout and the derived inner-fold seed.
-        test_size: Fraction of input rows to hold out.
+        seeds: One shuffle seed per repeat.
+        outer_cv_folds: Number of test folds per repeat.
         inner_cv_folds: Number of stratified folds within the training partition.
 
     Returns:
-        A split with holdout indices relative to frame and fold indices
-        relative to its training partition.
+        Outer splits in repeat and fold order, with inner indices relative
+        to each outer training partition.
 
     Raises:
         ValueError: If labels are missing, an inner fold cannot represent all
@@ -188,29 +192,15 @@ def make_variant_split(
     labels = frame["label"]
     if labels.isna().any():
         raise ValueError("Every input row requires a label.")
-    splitter = model_selection.StratifiedShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    train, test = next(splitter.split(labels, labels))
-    train_labels = labels.iloc[train]
-    classes = labels.unique()
-    test_counts = labels.iloc[test].value_counts().reindex(classes, fill_value=0)
-    if train_labels.nunique() != len(classes) or (test_counts < 2).any():
-        raise ValueError(f"Split {split_id} needs every class in training and two test rows per class.")
-    return VariantSplit(
-        split_id=split_id, seed=seed, train_idx=train, test_idx=test,
-        cv_splits=stratified_cv_split(train_labels, random_state=cv_seed(seed), n_splits=inner_cv_folds),
-    )
-
-
-def make_splits(frame: pd.DataFrame) -> list[VariantSplit]:
-    """Build the five class-stratified holdouts in the study's fixed seed order.
-
-    Args:
-        frame: Sample table with a label column for stratification.
-
-    Returns:
-        Five holdouts, each with cross-validation folds for its training rows.
-
-    Raises:
-        ValueError: If labels are missing or class counts cannot support a split.
-    """
-    return [make_variant_split(frame, i, seed) for i, seed in enumerate(HOLDOUT_SEEDS, 1)]
+    if labels.value_counts().min() < 2 * outer_cv_folds:
+        raise ValueError("Each outer test fold needs at least two rows per class.")
+    splits = []
+    for repeat, seed in enumerate(seeds, 1):
+        outer = _stratified_folds(labels, seed, outer_cv_folds)
+        for fold, (train, test) in enumerate(outer, 1):
+            splits.append(VariantSplit(
+                split_id=len(splits) + 1, repeat=repeat, outer_fold=fold, seed=seed,
+                train_idx=train, test_idx=test,
+                cv_splits=stratified_cv_split(labels.iloc[train], cv_seed(seed, fold), inner_cv_folds),
+            ))
+    return splits

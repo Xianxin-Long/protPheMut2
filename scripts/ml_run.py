@@ -1,10 +1,11 @@
-"""Train five stacking models and export repeated-holdout evaluation results."""
+"""Evaluate stacking or VEP logistic regressions with repeated nested stratified CV."""
 
 import argparse
+from collections.abc import Callable
 import fcntl
+from functools import partial
 import os
 from pathlib import Path
-import pickle
 import sys
 from tempfile import TemporaryDirectory
 
@@ -17,8 +18,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.ml_pipeline import train
-from src.ml_pipeline.data import encode_features, make_variant_split
-from src.ml_pipeline.evaluation import evaluate_predictions
+from src.ml_pipeline.data import VariantSplit, encode_features, make_splits, stratified_cv_split
+from src.ml_pipeline.evaluation import evaluate_predictions, logit_adjusted_labels, select_logit_tau
 from src.utils.feature_schema import FEATURE_IDS
 from src.utils.project_config import load_config
 
@@ -30,26 +31,40 @@ TRAINERS = (
     ("xgboost", train.train_xgboost),
 )
 METRICS = ("MCC", "balanced_accuracy", "AUROC", "AP", "F1")
+VEP_METHODS = (
+    "GEMME", "VESM-3B", "PoET-200M", "VenusREM2",
+    "AlphaMissense", "CPT-1", "ProteoCast", "ESM-IF1",
+)
 
 
-def _read_dataset(path: Path) -> pd.DataFrame:
+def _read_dataset(path: Path, *, labels_only: bool = False) -> pd.DataFrame:
     """Read a feature CSV and validate the fields needed for training.
 
     Args:
         path: CSV file produced by dataset generation.
+        labels_only: Load only mutation IDs and labels for the VEP comparison.
 
     Returns:
         A data frame with string mutation IDs and labels, and missing values
         for empty feature cells.
 
     Raises:
-        ValueError: If a required column is absent or a mutation or label is blank.
+        ValueError: If a required column is absent, the feature layout is
+            obsolete, or a mutation or label is blank.
     """
+    features = () if labels_only else FEATURE_IDS
     frame = pd.read_csv(
         path, dtype={"mutation": str, "label": str}, keep_default_na=False,
-        na_values={name: [""] for name in FEATURE_IDS},
+        usecols=["mutation", "label"] if labels_only else None,
+        na_values={name: [""] for name in features},
     )
-    missing = [name for name in ("mutation", *FEATURE_IDS, "label") if name not in frame]
+    # The 26-feature layout used E01 for the IQ-TREE site rate now stored in E05.
+    if {"P04", "P05", "P06", "S05", "S06"}.issubset(frame.columns):
+        raise ValueError(
+            "Legacy 26-feature CSV detected. Regenerate the dataset before training "
+            "because E01, S03 and S04 have changed meanings and IQ-TREE rates moved to E05."
+        )
+    missing = [name for name in ("mutation", *features, "label") if name not in frame]
     if missing:
         raise ValueError(f"Missing dataset columns: {', '.join(missing)}")
     for name in ("mutation", "label"):
@@ -58,22 +73,43 @@ def _read_dataset(path: Path) -> pd.DataFrame:
     return frame
 
 
+def _read_vep_scores(path: Path, mutations: pd.Series) -> np.ndarray:
+    """Align exactly one row per mutation to the main dataset's sample order."""
+    scores = pd.read_csv(path, dtype={"mutation": str})
+    if set(scores.columns) != {"mutation", *VEP_METHODS}:
+        raise ValueError(f"Expected mutation and the eight VEP columns: {', '.join(VEP_METHODS)}")
+    scores = scores.set_index("mutation")
+    if not mutations.is_unique or not scores.index.is_unique:
+        raise ValueError("Mutation IDs must be unique in both the dataset and the VEP scores.")
+    if len(scores) != len(mutations) or not mutations.isin(scores.index).all():
+        raise ValueError("VEP mutation IDs must match the dataset exactly.")
+    X = scores.loc[mutations, list(VEP_METHODS)].to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(X).any() or np.isnan(X).all(axis=0).any():
+        raise ValueError("VEP columns cannot contain infinity or be entirely missing.")
+    return X
+
+
 def _write_summary(results: list[dict], directory: Path) -> None:
-    """Average test metrics and macro curves with equal weight for each holdout.
+    """Export outer-fold metrics, repeat-level statistics and mean macro curves.
 
     Args:
-        results: Nonempty sequence of holdout scores from evaluate_predictions.
-            ROC curves share a grid. PR curves are aligned by recall.
-        directory: Existing directory for summary.csv, roc.csv, and pr.csv.
+        results: Outer test scores and curves with repeat and fold identifiers.
+        directory: Existing directory for performance, summary, ROC and PR CSVs.
     """
-    means = {metric: np.mean([r[metric] for r in results]) for metric in METRICS}
-    pd.DataFrame([means]).to_csv(directory / "summary.csv", index=False)
+    performance = pd.DataFrame(results, columns=["split_id", "repeat", "outer_fold", "seed", *METRICS])
+    performance.to_csv(directory / "performance.csv", index=False)
+    repeat_means = performance.groupby("repeat")[list(METRICS)].mean()
+    summary = {
+        metric: f"{values.mean():.4f} ± {values.std(ddof=1):.4f}"
+        for metric, values in repeat_means.items()
+    }
+    pd.DataFrame([summary]).to_csv(directory / "summary.csv", index=False, encoding="utf-8-sig")
 
     fpr = results[0]["ROC"][0]
     tpr = np.mean([r["ROC"][1] for r in results], axis=0)
     pd.DataFrame({"fpr": fpr, "tpr": tpr}).to_csv(directory / "roc.csv", index=False)
 
-    # Apply the same recall-step convention used for the within-holdout macro PR.
+    # Apply the same recall-step convention used for the within-fold macro PR.
     curves = [r["PR"] for r in results]
     recall = np.unique(np.concatenate([x for x, _ in curves]))
     precision = np.mean([y[np.searchsorted(x, recall)] for x, y in curves], axis=0)
@@ -84,7 +120,7 @@ def _publish(staged: Path, output_dir: Path) -> None:
     """Publish staged files while holding an exclusive lock on the output directory.
 
     Args:
-        staged: Directory containing the completed models and CSV files.
+        staged: Directory containing the completed CSV files.
         output_dir: Existing destination directory shared by concurrent runs.
 
     Raises:
@@ -103,75 +139,81 @@ def _publish(staged: Path, output_dir: Path) -> None:
         os.close(fd)
 
 
-def run_ml(dataset: Path, output_dir: Path, *, config: dict) -> None:
-    """Train five stacking models and evaluate each on its held-out rows.
+def _fit_stack(
+    cv_splits, X_train: np.ndarray, y_train: np.ndarray, *, config: dict, return_oof: bool = False,
+):
+    """Tune base estimators and optionally cross-fit the entire stack for tau."""
+    defaults = config["source_defaults"]
+    estimators = []
+    for name, fit in TRAINERS:
+        tuned = fit(cv_splits, X_train, y_train, source_defaults=defaults, **config["tuning"])
+        # Stacking refits each estimator. Keep only its chosen parameters here.
+        estimators.append((name, clone(tuned)))
 
-    Args:
-        dataset: Feature CSV with a mutation identifier and class label per row.
-        output_dir: Directory for fitted models, predictions for all rows,
-            and aggregate holdout metrics and curves.
-        config: ML configuration defining the splits, tuning, estimators,
-            stacking, and evaluation grid.
+    def fit_stack(X, y, splits):
+        return train.train_stacking(
+            estimators, X, y, cv_splits=splits, source_defaults=defaults, **config["stacking"],
+        )
 
-    Raises:
-        ValueError: If the configuration specifies a seed count other than five
-            or fewer than two ROC grid points, or the dataset cannot supply
-            the required features, labels, or stratified partitions.
-    """
-    seeds = config["data_split"]["holdout_seeds"]
-    if len(seeds) != 5:
-        raise ValueError("Configure five holdout_seeds, one for each model_1.pkl through model_5.pkl.")
-    n_points = config["evaluation"]["n_points"]
-    if n_points < 2:
-        raise ValueError("evaluation.n_points must be at least 2 for the ROC grid.")
+    fitted = fit_stack(X_train, y_train, cv_splits)
+    if not return_oof:
+        return fitted
+    # Each validation row must be held out from both the base fits and the
+    # meta LR. Rebuild stacking folds relative to each inner training set.
+    oof = np.empty((len(y_train), len(fitted.classes_)))
+    for fold, (fit_idx, val_idx) in enumerate(cv_splits, 1):
+        y_fit = y_train[fit_idx]
+        local_cv = stratified_cv_split(
+            y_fit, config["tuning"]["random_state"] + fold, n_splits=len(cv_splits),
+        )
+        stack = fit_stack(X_train[fit_idx], y_fit, local_cv)
+        oof[val_idx] = stack.predict_proba(X_train[val_idx])
+    return fitted, oof
 
-    frame = _read_dataset(dataset)
-    X, _ = encode_features(frame)
+
+def _evaluate_model(
+    frame: pd.DataFrame, X: np.ndarray, splits: list[VariantSplit], output_dir: Path,
+    *, fit: Callable, n_points: int, logit_adjustment: float | str | None = None,
+    tau_options: dict | None = None,
+) -> None:
+    """Use the same outer test scoring and five CSV exports for every model."""
     label_encoder = LabelEncoder().fit(frame["label"])
     y = label_encoder.transform(frame["label"])
-    defaults = config["source_defaults"]
-    split_options = defaults["data_split"]
-    splits = [
-        make_variant_split(frame, i, seed, test_size=split_options["test_size"],
-                           inner_cv_folds=split_options["inner_cv_folds"])
-        for i, seed in enumerate(seeds, 1)
-    ]
-
     output_dir.mkdir(parents=True, exist_ok=True)
     results = []
     with TemporaryDirectory(prefix=".ml-run-", dir=output_dir) as scratch:
         staged = Path(scratch)
         for split in splits:
-            print(f"Training model {split.split_id}/5 (seed {split.seed})", flush=True)
+            print(f"Repeat {split.repeat}/{splits[-1].repeat}, outer fold {split.outer_fold}/"
+                  f"{splits[-1].outer_fold} (seed {split.seed})", flush=True)
             X_train, y_train = X[split.train_idx], y[split.train_idx]
-            estimators = []
-            for name, fit in TRAINERS:
-                tuned = fit(
-                    split.cv_splits, X_train, y_train,
-                    source_defaults=defaults, **config["tuning"],
-                )
-                # Stacking refits each estimator. Keep only its chosen parameters here.
-                estimators.append((name, clone(tuned)))
-            model = train.train_stacking(
-                estimators, X_train, y_train, cv_splits=split.cv_splits,
-                source_defaults=defaults, **config["stacking"],
-            )
-            model.label_encoder_ = label_encoder
-            model.feature_ids_ = FEATURE_IDS
-            with (staged / f"model_{split.split_id}.pkl").open("wb") as stream:
-                pickle.dump(model, stream, protocol=pickle.HIGHEST_PROTOCOL)
-
+            if logit_adjustment == "tune":
+                model, oof = fit(split.cv_splits, X_train, y_train, return_oof=True)
+                tau = select_logit_tau(y_train, oof, split.cv_splits, **(tau_options or {}))
+            else:
+                model = fit(split.cv_splits, X_train, y_train)
+                tau = logit_adjustment
             probabilities = model.predict_proba(X)
-            predicted = model.predict(X)
+            if tau is None:
+                predicted = model.predict(X)
+            else:
+                priors = np.bincount(y_train, minlength=probabilities.shape[1]) / len(y_train)
+                predicted = logit_adjusted_labels(probabilities, priors, tau)
+                print(f"  split_id={split.split_id}, tau={tau}", flush=True)
             test = split.test_idx
-            results.append(evaluate_predictions(
+            split_info = {
+                "split_id": split.split_id, "repeat": split.repeat,
+                "outer_fold": split.outer_fold, "seed": split.seed,
+            }
+            scores = evaluate_predictions(
                 y[test], predicted[test], probabilities[test], n_points=n_points,
-            ))
+            )
+            results.append({**split_info, **scores})
 
             is_test = np.zeros(len(frame), dtype=bool)
             is_test[test] = True
             predictions = pd.DataFrame({
-                "split_id": split.split_id, "seed": split.seed,
+                **split_info,
                 "sample_id": np.arange(1, len(frame) + 1), "mutation": frame["mutation"],
                 "subset": np.where(is_test, "test", "train"), "true_label": frame["label"],
                 "predicted_label": label_encoder.inverse_transform(predicted),
@@ -183,13 +225,88 @@ def run_ml(dataset: Path, output_dir: Path, *, config: dict) -> None:
         _publish(staged, output_dir)
 
 
+def run_ml(
+    dataset: Path, output_dir: Path, *, config: dict, other_methods: Path | None = None,
+    logit_adjustment: float | str | None = None,
+) -> None:
+    """Evaluate the main stack or the eight individual VEPs and their joint L2 LR.
+
+    Args:
+        dataset: Main feature CSV providing the sample order and class labels.
+        output_dir: Destination for five CSVs per model.
+        config: ML settings for splitting, training, tuning and evaluation.
+        other_methods: Optional VEP score CSV keyed by mutation. Each VEP and
+            the combined model get a separate subdirectory in this mode.
+        logit_adjustment: A fixed nonnegative tau, "optuna" for the stack's
+            TPE search, or "tune" for the model's usual search (TPE for the
+            stack, grid for VEPs). By default only the stack uses adjustment.
+            Pass zero for an unadjusted stack.
+    """
+    if other_methods is None and logit_adjustment in (None, "tune"):
+        logit_adjustment = "optuna"
+    tau_options = None
+    if logit_adjustment == "optuna":
+        logit_adjustment = "tune"
+        tau_options = {
+            **config["tuning"],
+            "n_startup_trials": config["source_defaults"]["tuning"]["n_startup_trials"],
+        }
+    elif logit_adjustment is not None and logit_adjustment != "tune":
+        logit_adjustment = float(logit_adjustment)
+        if not np.isfinite(logit_adjustment) or logit_adjustment < 0:
+            raise ValueError("Logit adjustment tau must be finite and nonnegative.")
+    seeds = config["data_split"]["repeat_seeds"]
+    if len(seeds) != 5 or len(set(seeds)) != 5:
+        raise ValueError("Configure five distinct repeat_seeds, one per outer CV repeat.")
+    n_points = config["evaluation"]["n_points"]
+    if n_points < 2:
+        raise ValueError("evaluation.n_points must be at least 2 for the ROC grid.")
+
+    frame = _read_dataset(dataset, labels_only=other_methods is not None)
+    defaults = config["source_defaults"]
+    split_options = defaults["data_split"]
+    splits = make_splits(frame, seeds, outer_cv_folds=split_options["outer_cv_folds"],
+                         inner_cv_folds=split_options["inner_cv_folds"])
+    if other_methods is None:
+        X, _ = encode_features(frame)
+        _evaluate_model(
+            frame, X, splits, output_dir, fit=partial(_fit_stack, config=config),
+            n_points=n_points, logit_adjustment=logit_adjustment, tau_options=tau_options,
+        )
+        return
+
+    scores = _read_vep_scores(other_methods, frame["mutation"])
+    fit = partial(train.train_vep_lr, source_defaults=defaults)
+    models = {name: scores[:, [i]] for i, name in enumerate(VEP_METHODS)}
+    models["combined_L2_LR"] = scores
+    for name, X in models.items():
+        print(f"Evaluating {name}", flush=True)
+        _evaluate_model(
+            frame, X, splits, output_dir / name, fit=fit, n_points=n_points,
+            logit_adjustment=logit_adjustment, tau_options=tau_options,
+        )
+
+
 def main() -> None:
     """Train and evaluate models using the dataset and output paths from the CLI."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="Feature CSV produced by dataset_generation.py")
-    parser.add_argument("output_dir", type=Path, help="Directory for four CSVs and five fitted models")
+    parser.add_argument("output_dir", type=Path, help="Directory for five evaluation CSVs per model")
+    parser.add_argument(
+        "--other-methods", type=Path, metavar="CSV",
+        help="Use VEP scores from this CSV for eight unpenalized LRs and one joint L2 LR",
+    )
+    parser.add_argument(
+        "--logit-adjustment", metavar="TAU|tune|optuna", nargs="?", const="1",
+        help="Post-hoc logit adjustment changes labels only. 'optuna' maximizes inner "
+             "macro F1 over tau in [0, 1] with TPE for either model type. The stack "
+             "uses TPE by default and with 'tune'. VEPs default to no adjustment "
+             "and use a 0.05 grid with 'tune'. A number fixes tau "
+             "(0 disables adjustment, bare flag = 1).",
+    )
     args = parser.parse_args()
-    run_ml(args.dataset, args.output_dir, config=load_config("ml"))
+    run_ml(args.dataset, args.output_dir, config=load_config("ml"), other_methods=args.other_methods,
+           logit_adjustment=args.logit_adjustment)
     print(f"Saved results to {args.output_dir}")
 
 

@@ -1,8 +1,9 @@
 """Export paired and unpaired A3M files and the best PDB with local ColabFold.
 
-The shipped settings match the AlphaFold2 notebook defaults checked on
-2026-11-03. Predictions use the CPU on macOS and CUDA on Linux and Windows
-(WSL). An existing A3M and cached model weights allow offline prediction.
+MSA searches use UniRef only. Other settings follow the AlphaFold2 notebook
+defaults checked on 2026-11-03. Predictions use the CPU on macOS and CUDA on
+Linux and Windows (WSL). An existing A3M and cached model weights allow
+offline prediction.
 
 Examples:
     Run these commands from the project root with a query FASTA file:
@@ -43,7 +44,7 @@ _ENV = _ROOT / "tools" / "localcolabfold" / ".venv"
 _WEIGHTS = _ROOT / "tools" / "localcolabfold" / "weights"
 _DEFAULTS = {
     "initial_guess": None, "model_type": "auto",
-    "msa_mode": "mmseqs2_uniref_env", "use_templates": False,
+    "msa_mode": "mmseqs2_uniref", "use_templates": False,
     "custom_template_path": None, "custom_template_cache_path": None,
     "keep_existing_results": False, "rank_by": "auto",
     "pair_mode": "unpaired_paired", "pairing_strategy": "greedy",

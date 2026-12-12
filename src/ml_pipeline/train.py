@@ -1,4 +1,4 @@
-"""Tune four classifiers and stack their OOF probabilities."""
+"""Train the stacked classifier and logistic regressions on VEP scores."""
 
 from collections.abc import Callable, Iterable
 
@@ -12,6 +12,7 @@ from sklearn import ensemble
 from sklearn import impute
 from sklearn import linear_model
 from sklearn import metrics
+from sklearn import model_selection
 from sklearn import pipeline
 from sklearn import preprocessing
 from sklearn import svm
@@ -309,6 +310,62 @@ def _tune_and_refit(
     model = make_model(best_trial.params, 0)
     model.fit(X_train, y_train)
     return model
+
+
+def train_vep_lr(
+    cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    source_defaults: dict | None = None,
+    return_oof: bool = False,
+) -> pipeline.Pipeline | tuple[pipeline.Pipeline, np.ndarray]:
+    """Evaluate a single unpenalized score or tune L2 on joint scores, then refit.
+
+    The inner splits index only the outer training rows. Each candidate gets
+    its own fold-local imputer and scaler. Scoring the pooled out-of-fold
+    probabilities weights the fold Brier losses by validation set size.
+    With return_oof, also return the selected candidate's inner predictions
+    for tuning a decision rule without another set of fits.
+    """
+    defaults = _source_defaults(source_defaults)
+    options = defaults["vep_lr"]
+    splits = _prepare_cv_splits(cv_splits, len(y_train))
+    tolerance = defaults["tuning"]["loss_tie_tolerance"]
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("loss_tie_tolerance must be finite and nonnegative.")
+
+    if X_train.shape[1] == 1:
+        alphas = [0.0]
+    else:
+        alphas = options["alpha_choices"]
+        if not alphas or any(not np.isfinite(a) or a <= 0 for a in alphas):
+            raise ValueError("vep_lr.alpha_choices must contain finite positive values.")
+
+    def make_model(alpha: float) -> pipeline.Pipeline:
+        # lbfgs uses L2 with C = 1 / alpha. An infinite C removes the penalty.
+        params = {"C": 1.0 / alpha if alpha else np.inf}
+        if not alpha and tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8):
+            params = {"penalty": None}
+        return _make_pipeline(linear_model.LogisticRegression(
+            solver="lbfgs", max_iter=options["max_iter"], **params,
+        ), standardize=True)
+
+    losses = []
+    oof = []
+    for alpha in alphas:
+        probabilities = model_selection.cross_val_predict(
+            make_model(alpha), X_train, y_train, cv=splits, method="predict_proba",
+        )
+        losses.append(brier_loss(y_train, probabilities))
+        if return_oof:
+            oof.append(probabilities)
+    # As in the main search, select the first candidate within the tie tolerance.
+    cutoff = min(losses) + tolerance
+    best = next(i for i, loss in enumerate(losses) if loss <= cutoff)
+    print(f"  alpha={alphas[best]:g}, inner Brier={losses[best]:.8f}", flush=True)
+    fitted = make_model(alphas[best]).fit(X_train, y_train)
+    return (fitted, oof[best]) if return_oof else fitted
 
 
 def train_elastic_net(

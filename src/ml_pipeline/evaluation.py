@@ -1,8 +1,62 @@
 """Compute multiclass evaluation metrics and macro-averaged ROC/PR curves."""
 
 import numpy as np
+import optuna
 from sklearn import metrics
 from sklearn.ensemble import StackingClassifier
+
+
+def logit_adjusted_labels(
+    probabilities: np.ndarray, priors: np.ndarray, tau: float,
+) -> np.ndarray:
+    """Apply a common post-hoc prior adjustment to decisions only.
+
+    Priors can be a single training frequency vector or one vector per
+    out-of-fold prediction. Zero probabilities retain a score of -infinity.
+    """
+    if not np.isfinite(tau) or tau < 0:
+        raise ValueError("Logit adjustment tau must be finite and nonnegative.")
+    if not np.isfinite(priors).all() or np.any(priors <= 0):
+        raise ValueError("Each class needs a positive training frequency.")
+    with np.errstate(divide="ignore"):
+        scores = np.log(probabilities) - tau * np.log(priors)
+    return scores.argmax(axis=1)
+
+
+def select_logit_tau(
+    y_train: np.ndarray, oof: np.ndarray, cv_splits: list[tuple[np.ndarray, np.ndarray]],
+    *, n_trials: int | None = None, random_state: int = 42, n_startup_trials: int = 10,
+) -> float:
+    """Select one shared tau using only inner out-of-fold probabilities.
+
+    The stack uses its Optuna TPE trial budget. Without a trial budget, retain
+    the VEP comparison's 21-point grid. Both modes prefer smaller tau on ties.
+    """
+    priors = np.zeros(oof.shape, dtype=float)
+    for fit, valid in cv_splits:
+        priors[valid] = np.bincount(y_train[fit], minlength=oof.shape[1]) / len(fit)
+
+    def score(tau: float) -> float:
+        labels = logit_adjusted_labels(oof, priors, tau)
+        return float(metrics.f1_score(y_train, labels, average="macro"))
+
+    def objective(trial: optuna.Trial) -> float:
+        return score(trial.suggest_float("tau", 0.0, 1.0))
+
+    if n_trials is None:
+        sampler = optuna.samplers.GridSampler({"tau": [i / 20 for i in range(21)]}, seed=random_state)
+    else:
+        if n_trials < 1:
+            raise ValueError("Logit adjustment needs at least one Optuna trial.")
+        sampler = optuna.samplers.TPESampler(seed=random_state, n_startup_trials=n_startup_trials)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    # Include the original and fully adjusted rules in the same trial budget.
+    if n_trials is not None and n_trials >= 2:
+        study.enqueue_trial({"tau": 0.0})
+        study.enqueue_trial({"tau": 1.0})
+    study.optimize(objective, n_trials=n_trials, n_jobs=1)
+    best = study.best_value
+    return min(trial.params["tau"] for trial in study.trials if trial.value == best)
 
 
 def macro_curve_xy(

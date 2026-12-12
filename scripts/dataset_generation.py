@@ -72,8 +72,7 @@ def _method_options(options):
 def _evolution_features(records, queries, config, num_thread=1, *, paired_output=None):
     """Search for wild-type alignments and score all evolutionary features.
 
-    For one selected partner, E04 uses the ColabFold paired rows and both
-    complete query sequences.
+    E04 uses the paired alignment when a single partner is selected.
 
     Args:
         records: Parsed mutation records in input order.
@@ -84,7 +83,7 @@ def _evolution_features(records, queries, config, num_thread=1, *, paired_output
         paired_output: Destination for the joint A3M of all selected chains.
 
     Returns:
-        Mutation records with E01 through E04 scores, in input order.
+        Mutation records with E01 through E05 scores, in input order.
     """
     evolution = config["evolution"]
     defaults = config["source_defaults"]["evolution"]
@@ -105,8 +104,7 @@ def _evolution_features(records, queries, config, num_thread=1, *, paired_output
             _copy_atomic(paired, paired_output)
         evo = EvolEncoder.from_a3m(
             records, result["unpaired_a3m"], paired if construct is not None else None, target_source="unpaired",
-            msa_min_coverage=evolution["msa_min_coverage"], expected_target_sequence=queries[0].sequence,
-            num_thread=num_thread,
+            expected_target_sequence=queries[0].sequence, num_thread=num_thread,
             paired_construct=construct, dca_settings=dca,
         )
     evo.encode()
@@ -153,7 +151,7 @@ def generate_dataset(
     if len(partners) > 1:
         logging.getLogger(__name__).warning(
             "Using chains %s for dynamics and the joint paired MSA. Select one --partner-chain "
-            "for pair-specific S04-S06, G02 and E04; these columns will be missing.",
+            "for pair-specific E04, S03, S04 and G02. These columns will be missing.",
             ", ".join((chain_a, *partners)),
         )
     defaults = config["source_defaults"]
@@ -162,8 +160,6 @@ def generate_dataset(
         BiophysEncoder(records),
         StructEncoder(
             records, wt_structure, target, **chains,
-            contact_radius=struct["contact_radius"],
-            excluded_sequence_neighbors=struct["excluded_sequence_neighbors"],
             sasa_probe_radius=struct["sasa_probe_radius"], sasa_resolution=struct["sasa_resolution"],
         ),
         DynamicsEncoder(records, wt_structure, target, chain_a=chain_a, chain_b=partners,

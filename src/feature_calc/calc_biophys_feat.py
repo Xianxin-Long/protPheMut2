@@ -1,4 +1,4 @@
-"""Calculate biophysical differences P01-P06 in mutation-file order."""
+"""Calculate biophysical differences P01-P03 in mutation-file order."""
 
 from math import nan
 
@@ -27,27 +27,19 @@ SIDE_CHAIN_VOLUME = {
 # Simplified side-chain charge: D/E = -1, K/R = +1, all others (including H) = 0.
 CHARGE = dict.fromkeys(HYDROPHOBICITY, 0.0) | {"D": -1.0, "E": -1.0, "K": 1.0, "R": 1.0}
 
-# Feature convention: only F/W/Y count as aromatic; H is excluded.
-AROMATICITY = {aa: float(aa in "FWY") for aa in HYDROPHOBICITY}
-PRO = {aa: float(aa == "P") for aa in HYDROPHOBICITY}
-GLY = {aa: float(aa == "G") for aa in HYDROPHOBICITY}
-
 _SCALES = {
     "P01": HYDROPHOBICITY,
     "P02": SIDE_CHAIN_VOLUME,
     "P03": CHARGE,
-    "P04": AROMATICITY,
-    "P05": PRO,
-    "P06": GLY,
 }
 
 
 class BiophysEncoder:
-    """Compute mutant-minus-wild-type differences on six biophysical scales.
+    """Compute mutant-minus-wild-type differences on three biophysical scales.
 
     Attributes:
         mutations: Mutation records in input order, updated by encode() with
-            the P01-P06 differences.
+            the P01-P03 differences.
     """
 
     def __init__(self, path: MutationInput) -> None:
@@ -73,14 +65,11 @@ class BiophysEncoder:
         self.mutations = read_mutations(path)
 
     def encode(self) -> None:
-        """Adds P01-P06 in place, each using the signed difference mut - wt.
+        """Add P01-P03 in place, each using the signed difference mut - wt.
 
         P01 is Kyte-Doolittle hydropathy. P02 is the FAUJ880103 normalized
-        van der Waals volume. P03 is simplified charge. P04 is the F/W/Y
-        aromatic indicator.
-        P05 and P06 are Pro and Gly indicators, respectively: introduction is
-        +1, removal is -1, and no change is 0. A residue absent from a scale
-        gives NaN for that feature.
+        van der Waals volume. P03 is simplified charge. A residue absent
+        from a scale gives NaN for that feature.
         """
         for record in self.mutations:
             mut = record["mut"]

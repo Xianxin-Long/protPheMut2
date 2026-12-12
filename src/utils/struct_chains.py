@@ -67,24 +67,6 @@ class ChainSequence:
         """
         return self._query_positions.get((number, insertion_code.strip()))
 
-    def sequence_distances(self) -> tuple[int, ...]:
-        """Calculate sequence coordinates for filtering intrachain contact neighbors.
-
-        Returns:
-            A tuple of sequence coordinates starting at one. Coordinate-only
-            chains preserve forward author-number gaps and count inserted
-            residues separately. Declared sequences use consecutive positions.
-        """
-        if not self.observed_only:
-            return tuple(range(1, len(self.sequence) + 1))
-        distances = [1]
-        for before, after in zip(self.residue_ids, self.residue_ids[1:]):
-            # Keep forward author-number gaps in coordinate-only structures,
-            # and count inserted residues as distinct sequence neighbours.
-            step = max(1, after[0] - before[0]) if before and after else 1
-            distances.append(distances[-1] + step)
-        return tuple(distances)
-
 
 def _first_model(path: Path) -> Model:
     """Read the first coordinate model from a structure file.
