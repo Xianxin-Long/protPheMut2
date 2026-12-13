@@ -12,6 +12,10 @@ from src.utils.feature_schema import FEATURE_IDS
 
 REPEAT_SEEDS = (42, 43, 44, 45, 46)
 _DSSP_STATES = ("helix", "strand", "coil", "missing")
+ENCODED_FEATURE_IDS = tuple(
+    column for feature in FEATURE_IDS
+    for column in (tuple(f"S02_{state}" for state in _DSSP_STATES) if feature == "S02" else (feature,))
+)
 
 
 def encode_features(

@@ -1,5 +1,8 @@
-/tools/
+/*
+!/.gitignore
+!/config/
+!/scripts/
+!/src/
+
 .DS_Store
-/.cache/colabfold-*/
-/tmp/msa-server.lock
 __pycache__/

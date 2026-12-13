@@ -1,7 +1,9 @@
 """Train the stacked classifier and logistic regressions on VEP scores."""
 
 from collections.abc import Callable, Iterable
+import warnings
 
+from catboost import CatBoostClassifier
 import numpy as np
 from numpy.typing import ArrayLike
 import optuna
@@ -13,15 +15,17 @@ from sklearn import impute
 from sklearn import linear_model
 from sklearn import metrics
 from sklearn import model_selection
+from sklearn import neural_network
 from sklearn import pipeline
 from sklearn import preprocessing
 from sklearn import svm
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.utils.class_weight import compute_sample_weight
 from sklearn.utils.validation import check_is_fitted
-import xgboost
 
 from src.utils.project_config import load_config
 
-from .data import calibration_seed, calibration_split
+from .data import ENCODED_FEATURE_IDS, calibration_seed, calibration_split
 
 
 def _source_defaults(settings: dict | None) -> dict:
@@ -34,7 +38,10 @@ def _source_defaults(settings: dict | None) -> dict:
     Returns:
         The supplied dictionary or the source_defaults section of the ML config.
     """
-    return load_config("ml")["source_defaults"] if settings is None else settings
+    options = load_config("ml")["source_defaults"] if settings is None else settings
+    if options.get("class_weight") not in (None, "balanced"):
+        raise ValueError("source_defaults.class_weight must be null or 'balanced'.")
+    return options
 
 
 def _make_pipeline(estimator, *, standardize: bool = False):
@@ -57,6 +64,51 @@ def _make_pipeline(estimator, *, standardize: bool = False):
     return pipeline.Pipeline(steps)
 
 
+class _BalancedElasticNet(linear_model.LogisticRegression):
+    """Retry a stalled SAGA fit with a smaller gradient step.
+
+    Multiplying all sample weights by s and dividing C by s scales both
+    the data loss and the Elastic Net penalty by s. This keeps the optimum
+    and the relative class weights fixed while reducing SAGA's update size.
+    """
+
+    def fit(self, X, y, sample_weight=None):
+        original_c = self.C
+        try:
+            for scale in (1.0, 0.5, 0.25):
+                self.C = original_c / scale
+                weights = sample_weight
+                if scale != 1.0:
+                    weights = (np.full(len(y), scale) if sample_weight is None
+                               else np.asarray(sample_weight) * scale)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("error", category=ConvergenceWarning)
+                    try:
+                        super().fit(X, y, sample_weight=weights)
+                    except ConvergenceWarning:
+                        if scale == 0.25:
+                            raise
+                        continue
+                self.fit_scale_ = scale
+                return self
+        finally:
+            self.C = original_c
+
+
+class _BalancedCatBoostClassifier(CatBoostClassifier):
+    """Recompute inverse-frequency weights on every fit, including stacking clones."""
+
+    def fit(self, X, y, **kwargs):
+        return super().fit(X, y, sample_weight=compute_sample_weight("balanced", y), **kwargs)
+
+
+class _BalancedMLPClassifier(neural_network.MLPClassifier):
+    """Balance each training subset independently, leaving preprocessing unweighted."""
+
+    def fit(self, X, y):
+        return super().fit(X, y, sample_weight=compute_sample_weight("balanced", y))
+
+
 class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
     """Fit an RBF-SVM with fit-local stratified sigmoid calibration.
 
@@ -70,6 +122,7 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
     def __init__(
         self, C: float = 1.0, gamma: str | float = "scale", random_state: int = 42,
         *, calibration_folds: int = 2, calibration_n_jobs: int = 1,
+        class_weight: str | None = None,
     ):
         """Set the RBF-SVM hyperparameters used for each fit.
 
@@ -79,12 +132,14 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
             random_state: Seed for this fitting subset's calibration folds.
             calibration_folds: Number of stratified folds for sigmoid calibration.
             calibration_n_jobs: Number of parallel calibration jobs.
+            class_weight: Optional weighting of the SVC training examples only.
         """
         self.C = C
         self.gamma = gamma
         self.random_state = random_state
         self.calibration_folds = calibration_folds
         self.calibration_n_jobs = calibration_n_jobs
+        self.class_weight = class_weight
 
     def fit(self, X, y, *, fold_membership=None):
         """Calibrate from stratified out-of-fold scores on the supplied rows.
@@ -109,8 +164,9 @@ class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
         # In sklearn 1.9 the default disables SVC's deprecated internal calibrator.
         raw_svm = _make_pipeline(svm.SVC(
             C=self.C, gamma=self.gamma, kernel="rbf",
-            decision_function_shape="ovr",
+            decision_function_shape="ovr", class_weight=self.class_weight,
         ), standardize=True)
+        # The sigmoid is always fit on unweighted out-of-fold scores.
         self.calibrator_ = calibration.CalibratedClassifierCV(
             estimator=raw_svm, method="sigmoid", cv=folds,
             ensemble=False, n_jobs=self.calibration_n_jobs,
@@ -185,12 +241,13 @@ def _select_best_trial(
     )
 
 
-def brier_loss(y_true: ArrayLike, proba: ArrayLike) -> float:
+def brier_loss(y_true: ArrayLike, proba: ArrayLike, *, sample_weight=None) -> float:
     """Compute half the mean summed squared probability error.
 
     Args:
         y_true: Integer class indices corresponding to probability columns.
         proba: Matrix of shape (n_samples, n_classes), in fixed class order.
+        sample_weight: Optional weights for the mean over samples.
 
     Returns:
         Brier loss, equal to positive-class MSE for binary classification.
@@ -201,8 +258,14 @@ def brier_loss(y_true: ArrayLike, proba: ArrayLike) -> float:
         y_true,
         probabilities,
         labels=np.arange(probabilities.shape[1]),
+        sample_weight=sample_weight,
         scale_by_half=True,
     )
+
+
+def balanced_brier_loss(y_true: ArrayLike, proba: ArrayLike) -> float:
+    """Average half-scaled Brier loss equally across observed true classes."""
+    return brier_loss(y_true, proba, sample_weight=compute_sample_weight("balanced", y_true))
 
 
 def _prepare_cv_splits(
@@ -248,7 +311,7 @@ def _tune_and_refit(
     random_state: int,
     source_defaults: dict,
 ):
-    """Minimize validation-size-weighted Brier loss and refit on all training rows.
+    """Minimize ordinary Brier loss across validation samples and refit on all training rows.
 
     Args:
         cv_splits: Pairs of fit and validation row positions relative to X_train.
@@ -281,6 +344,9 @@ def _tune_and_refit(
         ),
         pruner=optuna.pruners.NopPruner(),
     )
+    # Fixed seeds and splits make repeated candidates identical within a study.
+    # ExtraTrees, for example, has only 36 possible parameter combinations.
+    evaluated = {}
 
     def objective(trial: optuna.Trial) -> float:
         """Evaluate the candidate hyperparameters for one trial.
@@ -292,6 +358,9 @@ def _tune_and_refit(
             Mean fold Brier loss weighted by the number of validation samples.
         """
         params = suggest_params(trial)
+        key = tuple(sorted(params.items()))
+        if key in evaluated:
+            return evaluated[key]
         fold_losses = []
         fold_sizes = []
         for fold, (fit_idx, val_idx) in enumerate(splits, start=1):
@@ -300,7 +369,8 @@ def _tune_and_refit(
             probabilities = model.predict_proba(X_train[val_idx])
             fold_losses.append(brier_loss(y_train[val_idx], probabilities))
             fold_sizes.append(len(val_idx))
-        return float(np.average(fold_losses, weights=fold_sizes))
+        evaluated[key] = float(np.average(fold_losses, weights=fold_sizes))
+        return evaluated[key]
 
     study.optimize(
         objective, n_trials=n_trials, n_jobs=tuning["n_jobs"],
@@ -320,11 +390,11 @@ def train_vep_lr(
     source_defaults: dict | None = None,
     return_oof: bool = False,
 ) -> pipeline.Pipeline | tuple[pipeline.Pipeline, np.ndarray]:
-    """Evaluate a single unpenalized score or tune L2 on joint scores, then refit.
+    """Fit an unpenalized single-score LR or tune L2 LR on the joint scores.
 
     The inner splits index only the outer training rows. Each candidate gets
-    its own fold-local imputer and scaler. Scoring the pooled out-of-fold
-    probabilities weights the fold Brier losses by validation set size.
+    its own fold-local imputer and scaler. Score pooled out-of-fold
+    probabilities with equal weight per sample, independent of training weights.
     With return_oof, also return the selected candidate's inner predictions
     for tuning a decision rule without another set of fits.
     """
@@ -348,7 +418,7 @@ def train_vep_lr(
         if not alpha and tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8):
             params = {"penalty": None}
         return _make_pipeline(linear_model.LogisticRegression(
-            solver="lbfgs", max_iter=options["max_iter"], **params,
+            solver="lbfgs", class_weight=defaults.get("class_weight"), max_iter=options["max_iter"], **params,
         ), standardize=True)
 
     losses = []
@@ -392,6 +462,8 @@ def train_elastic_net(
     """
     source_defaults = _source_defaults(source_defaults)
     options = source_defaults["elastic_net"]
+    classifier = (_BalancedElasticNet if source_defaults.get("class_weight") == "balanced"
+                  else linear_model.LogisticRegression)
 
     def suggest_params(trial: optuna.Trial) -> dict:
         """Sample the regularization settings for Elastic Net logistic regression.
@@ -422,8 +494,9 @@ def train_elastic_net(
         legacy = {}
         if tuple(map(int, sklearn.__version__.split(".")[:2])) < (1, 8):
             legacy["penalty"] = "elasticnet"
-        return _make_pipeline(linear_model.LogisticRegression(
-            **params, **legacy, solver="saga", max_iter=options["max_iter"], random_state=random_state,
+        return _make_pipeline(classifier(
+            **params, **legacy, solver="saga", class_weight=source_defaults.get("class_weight"),
+            max_iter=options["max_iter"], random_state=random_state,
         ), standardize=True)
 
     return _tune_and_refit(
@@ -486,6 +559,7 @@ def train_rbf_svm(
             **params, random_state=calibration_seed(random_state, fold),
             calibration_folds=source_defaults["data_split"]["calibration_folds"],
             calibration_n_jobs=options["calibration_n_jobs"],
+            class_weight=source_defaults.get("class_weight"),
         )
 
     return _tune_and_refit(
@@ -549,7 +623,7 @@ def train_extra_trees(
         del fold
         return _make_pipeline(ensemble.ExtraTreesClassifier(
             **params, n_estimators=options["n_estimators"],
-            class_weight=None, n_jobs=options["n_jobs"], random_state=random_state,
+            class_weight=source_defaults.get("class_weight"), n_jobs=options["n_jobs"], random_state=random_state,
         ))
 
     return _tune_and_refit(
@@ -558,7 +632,7 @@ def train_extra_trees(
     )
 
 
-def train_xgboost(
+def train_catboost(
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
     X_train: np.ndarray,
     y_train: np.ndarray,
@@ -567,7 +641,7 @@ def train_xgboost(
     random_state: int = 42,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
-    """Tune binary/multiclass XGBoost without early stopping, then refit.
+    """Tune binary or multiclass CatBoost with ordered boosting, then refit.
 
     Args:
         cv_splits: Fixed stratified CV row positions within X_train.
@@ -583,55 +657,91 @@ def train_xgboost(
     n_classes = len(np.unique(y_train))
 
     source_defaults = _source_defaults(source_defaults)
-    options = source_defaults["xgboost"]
+    options = source_defaults["catboost"]
+    classifier = (_BalancedCatBoostClassifier if source_defaults.get("class_weight") == "balanced"
+                  else CatBoostClassifier)
 
     def suggest_params(trial: optuna.Trial) -> dict:
-        """Sample tree, learning rate, and regularization settings for XGBoost.
-
-        Args:
-            trial: Current Optuna trial.
-
-        Returns:
-            Candidate tree depth, tree count, learning rate, minimum child weight,
-            and L2 regularization strength.
-        """
+        """Sample tree, learning rate, and regularization settings for CatBoost."""
         return {
-            "max_depth": trial.suggest_int("max_depth", *options["max_depth_range"]),
-            "n_estimators": trial.suggest_categorical(
-                "n_estimators", options["n_estimators_choices"]
+            "depth": trial.suggest_int("depth", *options["depth_range"]),
+            "iterations": trial.suggest_categorical(
+                "iterations", options["iterations_choices"]
             ),
             "learning_rate": trial.suggest_float(
                 "learning_rate", *options["learning_rate_range"], log=True
             ),
-            "min_child_weight": trial.suggest_categorical(
-                "min_child_weight", options["min_child_weight_choices"]
+            "l2_leaf_reg": trial.suggest_float(
+                "l2_leaf_reg", *options["l2_leaf_reg_range"], log=True
             ),
-            "reg_lambda": trial.suggest_float(
-                "reg_lambda", *options["reg_lambda_range"], log=True
+            "random_strength": trial.suggest_float(
+                "random_strength", *options["random_strength_range"]
             ),
         }
 
     def make_model(params: dict, fold: int) -> pipeline.Pipeline:
-        """Build an XGBoost pipeline for the training set's number of classes.
-
-        Args:
-            params: Candidate hyperparameters for XGBClassifier.
-            fold: Fold number supplied by the tuning routine and unused here.
-
-        Returns:
-            An unfitted pipeline with median imputation and XGBoost.
-        """
+        """Choose the loss from the training set's number of classes."""
         del fold
-        objective_params = {"objective": "binary:logistic"}
-        if n_classes > 2:
-            objective_params = {
-                "objective": "multi:softprob", "num_class": n_classes,
-            }
-        return _make_pipeline(xgboost.XGBClassifier(
-            **params, **objective_params, subsample=options["subsample"],
-            colsample_bytree=options["colsample_bytree"], reg_alpha=options["reg_alpha"],
-            n_jobs=options["n_jobs"], random_state=random_state,
+        return _make_pipeline(classifier(
+            **params,
+            loss_function="Logloss" if n_classes == 2 else "MultiClass",
+            grow_policy=options["grow_policy"],
+            boosting_type=options["boosting_type"],
+            bootstrap_type=options["bootstrap_type"],
+            bagging_temperature=options["bagging_temperature"],
+            rsm=options["rsm"],
+            random_seed=random_state,
+            thread_count=options["thread_count"],
+            task_type=options["task_type"],
+            allow_writing_files=False,
+            verbose=False,
         ))
+
+    return _tune_and_refit(
+        cv_splits, X_train, y_train, suggest_params, make_model, n_trials,
+        random_state=random_state, source_defaults=source_defaults,
+    )
+
+
+def train_mlp(
+    cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    n_trials: int = 50,
+    *,
+    random_state: int = 42,
+    source_defaults: dict | None = None,
+) -> pipeline.Pipeline:
+    """Tune only the MLP's L2 penalty by inner-fold ordinary Brier loss.
+
+    Accept the full encoded matrix or its 24-column projection without
+    S02_missing. Keep the projection in the pipeline so stacking clones use
+    the same inputs during tuning, cross-fitting and prediction.
+    """
+    source_defaults = _source_defaults(source_defaults)
+    options = source_defaults["mlp"]
+    classifier = (_BalancedMLPClassifier if source_defaults.get("class_weight") == "balanced"
+                  else neural_network.MLPClassifier)
+    n_columns = len(ENCODED_FEATURE_IDS)
+    X_train = np.asarray(X_train)
+    if X_train.ndim != 2 or X_train.shape[1] not in (n_columns, n_columns - 1):
+        raise ValueError("Expected all encoded features or all except S02_missing.")
+
+    def suggest_params(trial: optuna.Trial) -> dict:
+        return {"alpha": trial.suggest_float("alpha", *options["alpha_range"], log=True)}
+
+    def make_model(params: dict, fold: int) -> pipeline.Pipeline:
+        model = _make_pipeline(classifier(
+            hidden_layer_sizes=tuple(options["hidden_layer_sizes"]),
+            activation=options["activation"], solver=options["solver"],
+            max_iter=options["max_iter"], random_state=random_state, **params,
+        ), standardize=True)
+        if X_train.shape[1] == n_columns:
+            projection = preprocessing.FunctionTransformer(
+                np.delete, kw_args={"obj": ENCODED_FEATURE_IDS.index("S02_missing"), "axis": 1},
+            )
+            model.steps.insert(0, ("drop_s02_missing", projection))
+        return model
 
     return _tune_and_refit(
         cv_splits, X_train, y_train, suggest_params, make_model, n_trials,

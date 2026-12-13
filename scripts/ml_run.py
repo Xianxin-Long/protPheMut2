@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed, parallel_config
 from sklearn.base import clone
 from sklearn.preprocessing import LabelEncoder
 
@@ -28,7 +29,8 @@ TRAINERS = (
     ("elastic_net", train.train_elastic_net),
     ("rbf_svm", train.train_rbf_svm),
     ("extra_trees", train.train_extra_trees),
-    ("xgboost", train.train_xgboost),
+    ("catboost", train.train_catboost),
+    ("mlp", train.train_mlp),
 )
 METRICS = ("MCC", "balanced_accuracy", "AUROC", "AP", "F1")
 VEP_METHODS = (
@@ -174,32 +176,45 @@ def _fit_stack(
 def _evaluate_model(
     frame: pd.DataFrame, X: np.ndarray, splits: list[VariantSplit], output_dir: Path,
     *, fit: Callable, n_points: int, logit_adjustment: float | str | None = None,
-    tau_options: dict | None = None,
+    tau_options: dict | None = None, num_thread: int = 1,
 ) -> None:
     """Use the same outer test scoring and five CSV exports for every model."""
     label_encoder = LabelEncoder().fit(frame["label"])
     y = label_encoder.transform(frame["label"])
+    n_repeats, n_folds = splits[-1].repeat, splits[-1].outer_fold
+
+    def predict_fold(split: VariantSplit) -> tuple[np.ndarray, np.ndarray]:
+        print(f"Repeat {split.repeat}/{n_repeats}, outer fold {split.outer_fold}/"
+              f"{n_folds} (seed {split.seed})", flush=True)
+        X_train, y_train = X[split.train_idx], y[split.train_idx]
+        if logit_adjustment == "tune":
+            model, oof = fit(split.cv_splits, X_train, y_train, return_oof=True)
+            tau = select_logit_tau(y_train, oof, split.cv_splits, **(tau_options or {}))
+        else:
+            model = fit(split.cv_splits, X_train, y_train)
+            tau = logit_adjustment
+        probabilities = model.predict_proba(X)
+        if tau is None:
+            predicted = model.predict(X)
+        else:
+            priors = np.bincount(y_train, minlength=probabilities.shape[1]) / len(y_train)
+            predicted = logit_adjusted_labels(probabilities, priors, tau)
+            print(f"  split_id={split.split_id}, tau={tau}", flush=True)
+        return predicted, probabilities
+
     output_dir.mkdir(parents=True, exist_ok=True)
     results = []
     with TemporaryDirectory(prefix=".ml-run-", dir=output_dir) as scratch:
         staged = Path(scratch)
-        for split in splits:
-            print(f"Repeat {split.repeat}/{splits[-1].repeat}, outer fold {split.outer_fold}/"
-                  f"{splits[-1].outer_fold} (seed {split.seed})", flush=True)
-            X_train, y_train = X[split.train_idx], y[split.train_idx]
-            if logit_adjustment == "tune":
-                model, oof = fit(split.cv_splits, X_train, y_train, return_oof=True)
-                tau = select_logit_tau(y_train, oof, split.cv_splits, **(tau_options or {}))
-            else:
-                model = fit(split.cv_splits, X_train, y_train)
-                tau = logit_adjustment
-            probabilities = model.predict_proba(X)
-            if tau is None:
-                predicted = model.predict(X)
-            else:
-                priors = np.bincount(y_train, minlength=probabilities.shape[1]) / len(y_train)
-                predicted = logit_adjusted_labels(probabilities, priors, tau)
-                print(f"  split_id={split.split_id}, tau={tau}", flush=True)
+        if num_thread == 1:
+            outputs = map(predict_fold, splits)
+        else:
+            with parallel_config(backend="loky", inner_max_num_threads=1):
+                outputs = Parallel(n_jobs=min(num_thread, len(splits)), return_as="generator")(
+                    delayed(predict_fold)(split) for split in splits
+                )
+        # Consume in split order so only the parent writes the shared CSV.
+        for split, (predicted, probabilities) in zip(splits, outputs, strict=True):
             test = split.test_idx
             split_info = {
                 "split_id": split.split_id, "repeat": split.repeat,
@@ -227,7 +242,7 @@ def _evaluate_model(
 
 def run_ml(
     dataset: Path, output_dir: Path, *, config: dict, other_methods: Path | None = None,
-    logit_adjustment: float | str | None = None,
+    logit_adjustment: float | str | None = None, num_thread: int = 1,
 ) -> None:
     """Evaluate the main stack or the eight individual VEPs and their joint L2 LR.
 
@@ -241,7 +256,10 @@ def run_ml(
             TPE search, or "tune" for the model's usual search (TPE for the
             stack, grid for VEPs). By default only the stack uses adjustment.
             Pass zero for an unadjusted stack.
+        num_thread: Maximum number of outer CV folds to run concurrently per model.
     """
+    if type(num_thread) is not int or num_thread < 1:
+        raise ValueError("num_thread must be a positive integer")
     if other_methods is None and logit_adjustment in (None, "tune"):
         logit_adjustment = "optuna"
     tau_options = None
@@ -249,6 +267,7 @@ def run_ml(
         logit_adjustment = "tune"
         tau_options = {
             **config["tuning"],
+            **config.get("logit_adjustment", {}),
             "n_startup_trials": config["source_defaults"]["tuning"]["n_startup_trials"],
         }
     elif logit_adjustment is not None and logit_adjustment != "tune":
@@ -269,9 +288,13 @@ def run_ml(
                          inner_cv_folds=split_options["inner_cv_folds"])
     if other_methods is None:
         X, _ = encode_features(frame)
+        if num_thread > 1:
+            # Avoid each concurrent fold starting another full set of stacking jobs.
+            config = {**config, "stacking": {**config["stacking"], "n_jobs": 1}}
         _evaluate_model(
             frame, X, splits, output_dir, fit=partial(_fit_stack, config=config),
             n_points=n_points, logit_adjustment=logit_adjustment, tau_options=tau_options,
+            num_thread=num_thread,
         )
         return
 
@@ -283,7 +306,7 @@ def run_ml(
         print(f"Evaluating {name}", flush=True)
         _evaluate_model(
             frame, X, splits, output_dir / name, fit=fit, n_points=n_points,
-            logit_adjustment=logit_adjustment, tau_options=tau_options,
+            logit_adjustment=logit_adjustment, tau_options=tau_options, num_thread=num_thread,
         )
 
 
@@ -292,6 +315,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="Feature CSV produced by dataset_generation.py")
     parser.add_argument("output_dir", type=Path, help="Directory for five evaluation CSVs per model")
+    parser.add_argument(
+        "--num-thread", "--num_thread", type=int, default=1,
+        help="Maximum number of outer CV folds to run concurrently per model (default: 1)",
+    )
     parser.add_argument(
         "--other-methods", type=Path, metavar="CSV",
         help="Use VEP scores from this CSV for eight unpenalized LRs and one joint L2 LR",
@@ -305,8 +332,10 @@ def main() -> None:
              "(0 disables adjustment, bare flag = 1).",
     )
     args = parser.parse_args()
+    if args.num_thread < 1:
+        parser.error("--num-thread must be a positive integer")
     run_ml(args.dataset, args.output_dir, config=load_config("ml"), other_methods=args.other_methods,
-           logit_adjustment=args.logit_adjustment)
+           logit_adjustment=args.logit_adjustment, num_thread=args.num_thread)
     print(f"Saved results to {args.output_dir}")
 
 
