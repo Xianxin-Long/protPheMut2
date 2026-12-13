@@ -3,7 +3,6 @@
 from collections.abc import Callable, Iterable
 import warnings
 
-from catboost import CatBoostClassifier
 import numpy as np
 from numpy.typing import ArrayLike
 import optuna
@@ -22,6 +21,7 @@ from sklearn import svm
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils.class_weight import compute_sample_weight
 from sklearn.utils.validation import check_is_fitted
+import xgboost
 
 from src.utils.project_config import load_config
 
@@ -95,7 +95,7 @@ class _BalancedElasticNet(linear_model.LogisticRegression):
             self.C = original_c
 
 
-class _BalancedCatBoostClassifier(CatBoostClassifier):
+class _BalancedXGBClassifier(xgboost.XGBClassifier):
     """Recompute inverse-frequency weights on every fit, including stacking clones."""
 
     def fit(self, X, y, **kwargs):
@@ -632,7 +632,7 @@ def train_extra_trees(
     )
 
 
-def train_catboost(
+def train_xgboost(
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
     X_train: np.ndarray,
     y_train: np.ndarray,
@@ -641,7 +641,7 @@ def train_catboost(
     random_state: int = 42,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
-    """Tune binary or multiclass CatBoost with ordered boosting, then refit.
+    """Tune binary/multiclass XGBoost without early stopping, then refit.
 
     Args:
         cv_splits: Fixed stratified CV row positions within X_train.
@@ -657,44 +657,56 @@ def train_catboost(
     n_classes = len(np.unique(y_train))
 
     source_defaults = _source_defaults(source_defaults)
-    options = source_defaults["catboost"]
-    classifier = (_BalancedCatBoostClassifier if source_defaults.get("class_weight") == "balanced"
-                  else CatBoostClassifier)
+    options = source_defaults["xgboost"]
+    classifier = (_BalancedXGBClassifier if source_defaults.get("class_weight") == "balanced"
+                  else xgboost.XGBClassifier)
 
     def suggest_params(trial: optuna.Trial) -> dict:
-        """Sample tree, learning rate, and regularization settings for CatBoost."""
+        """Sample tree, learning rate, and regularization settings for XGBoost.
+
+        Args:
+            trial: Current Optuna trial.
+
+        Returns:
+            Candidate tree depth, tree count, learning rate, minimum child weight,
+            and L2 regularization strength.
+        """
         return {
-            "depth": trial.suggest_int("depth", *options["depth_range"]),
-            "iterations": trial.suggest_categorical(
-                "iterations", options["iterations_choices"]
+            "max_depth": trial.suggest_int("max_depth", *options["max_depth_range"]),
+            "n_estimators": trial.suggest_categorical(
+                "n_estimators", options["n_estimators_choices"]
             ),
             "learning_rate": trial.suggest_float(
                 "learning_rate", *options["learning_rate_range"], log=True
             ),
-            "l2_leaf_reg": trial.suggest_float(
-                "l2_leaf_reg", *options["l2_leaf_reg_range"], log=True
+            "min_child_weight": trial.suggest_categorical(
+                "min_child_weight", options["min_child_weight_choices"]
             ),
-            "random_strength": trial.suggest_float(
-                "random_strength", *options["random_strength_range"]
+            "reg_lambda": trial.suggest_float(
+                "reg_lambda", *options["reg_lambda_range"], log=True
             ),
         }
 
     def make_model(params: dict, fold: int) -> pipeline.Pipeline:
-        """Choose the loss from the training set's number of classes."""
+        """Build an XGBoost pipeline for the training set's number of classes.
+
+        Args:
+            params: Candidate hyperparameters for XGBClassifier.
+            fold: Fold number supplied by the tuning routine and unused here.
+
+        Returns:
+            An unfitted pipeline with median imputation and XGBoost.
+        """
         del fold
+        objective_params = {"objective": "binary:logistic"}
+        if n_classes > 2:
+            objective_params = {
+                "objective": "multi:softprob", "num_class": n_classes,
+            }
         return _make_pipeline(classifier(
-            **params,
-            loss_function="Logloss" if n_classes == 2 else "MultiClass",
-            grow_policy=options["grow_policy"],
-            boosting_type=options["boosting_type"],
-            bootstrap_type=options["bootstrap_type"],
-            bagging_temperature=options["bagging_temperature"],
-            rsm=options["rsm"],
-            random_seed=random_state,
-            thread_count=options["thread_count"],
-            task_type=options["task_type"],
-            allow_writing_files=False,
-            verbose=False,
+            **params, **objective_params, subsample=options["subsample"],
+            colsample_bytree=options["colsample_bytree"], reg_alpha=options["reg_alpha"],
+            n_jobs=options["n_jobs"], random_state=random_state,
         ))
 
     return _tune_and_refit(

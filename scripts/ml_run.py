@@ -29,7 +29,7 @@ TRAINERS = (
     ("elastic_net", train.train_elastic_net),
     ("rbf_svm", train.train_rbf_svm),
     ("extra_trees", train.train_extra_trees),
-    ("catboost", train.train_catboost),
+    ("xgboost", train.train_xgboost),
     ("mlp", train.train_mlp),
 )
 METRICS = ("MCC", "balanced_accuracy", "AUROC", "AP", "F1")
