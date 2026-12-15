@@ -9,6 +9,17 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+# On macOS, pip PyTorch and conda scikit-learn can load two different copies
+# of OpenMP and abort. Select the environment's runtime before native imports.
+if __name__ == "__main__" and sys.platform == "darwin" and "DYLD_LIBRARY_PATH" not in os.environ:
+    import sysconfig
+
+    lib = Path(sys.prefix) / "lib"
+    torch_omp = Path(sysconfig.get_path("platlib")) / "torch/lib/libomp.dylib"
+    if (lib / "libomp.dylib").is_file() and torch_omp.is_file():
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]],
+                  {**os.environ, "DYLD_LIBRARY_PATH": str(lib)})
+
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed, parallel_config
@@ -29,8 +40,8 @@ TRAINERS = (
     ("elastic_net", train.train_elastic_net),
     ("rbf_svm", train.train_rbf_svm),
     ("extra_trees", train.train_extra_trees),
-    ("xgboost", train.train_xgboost),
-    ("mlp", train.train_mlp),
+    ("catboost", train.train_catboost),
+    ("tabm", train.train_tabm),
 )
 METRICS = ("MCC", "balanced_accuracy", "AUROC", "AP", "F1")
 VEP_METHODS = (
@@ -200,6 +211,10 @@ def _evaluate_model(
             priors = np.bincount(y_train, minlength=probabilities.shape[1]) / len(y_train)
             predicted = logit_adjusted_labels(probabilities, priors, tau)
             print(f"  split_id={split.split_id}, tau={tau}", flush=True)
+        for name in ("catboost", "tabm"):
+            if name in getattr(model, "named_estimators_", {}):
+                params = model.named_estimators_[name][-1].get_params()
+                print(f"  split_id={split.split_id}, {name}={params}", flush=True)
         return predicted, probabilities
 
     output_dir.mkdir(parents=True, exist_ok=True)

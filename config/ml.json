@@ -49,23 +49,29 @@
       "n_estimators": 500,
       "n_jobs": 1
     },
-    "xgboost": {
-      "max_depth_range": [2, 4],
-      "n_estimators_choices": [100, 200, 300],
+    "catboost": {
+      "depth_range": [3, 6],
+      "iterations_choices": [100, 200, 300, 500],
       "learning_rate_range": [0.01, 0.1],
-      "min_child_weight_choices": [1, 5, 10],
-      "reg_lambda_range": [1.0, 30.0],
-      "subsample": 0.8,
-      "colsample_bytree": 0.8,
-      "reg_alpha": 0.0,
-      "n_jobs": 1
+      "l2_leaf_reg_range": [0.5, 30.0],
+      "random_strength_range": [0.0, 2.0],
+      "grow_policy": "SymmetricTree",
+      "boosting_type": "Ordered",
+      "bootstrap_type": "Bayesian",
+      "bagging_temperature": 1.0,
+      "rsm": 1.0,
+      "thread_count": 1,
+      "task_type": "CPU"
     },
-    "mlp": {
-      "hidden_layer_sizes": [16, 8],
-      "activation": "relu",
-      "solver": "lbfgs",
-      "alpha_range": [0.0001, 10.0],
-      "max_iter": 10000
+    "tabm": {
+      "k": 16,
+      "batch_size": 128,
+      "n_blocks_range": [2, 3],
+      "d_block_choices": [64, 96, 128],
+      "dropout_range": [0.0, 0.3],
+      "lr_range": [0.0005, 0.005],
+      "weight_decay_range": [0.0001, 0.01],
+      "epochs_choices": [10, 20, 40]
     },
     "stacking": {
       "class_weight": null,

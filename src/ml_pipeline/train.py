@@ -1,8 +1,10 @@
 """Train the stacked classifier and logistic regressions on VEP scores."""
 
 from collections.abc import Callable, Iterable
+from threading import Lock
 import warnings
 
+from catboost import CatBoostClassifier, Pool
 import numpy as np
 from numpy.typing import ArrayLike
 import optuna
@@ -14,14 +16,13 @@ from sklearn import impute
 from sklearn import linear_model
 from sklearn import metrics
 from sklearn import model_selection
-from sklearn import neural_network
 from sklearn import pipeline
 from sklearn import preprocessing
 from sklearn import svm
 from sklearn.exceptions import ConvergenceWarning
-from sklearn.utils.class_weight import compute_sample_weight
-from sklearn.utils.validation import check_is_fitted
-import xgboost
+from sklearn.utils.class_weight import compute_class_weight, compute_sample_weight
+from sklearn.utils.multiclass import check_classification_targets
+from sklearn.utils.validation import check_is_fitted, validate_data
 
 from src.utils.project_config import load_config
 
@@ -95,18 +96,119 @@ class _BalancedElasticNet(linear_model.LogisticRegression):
             self.C = original_c
 
 
-class _BalancedXGBClassifier(xgboost.XGBClassifier):
+class _CatBoostClassifier(CatBoostClassifier):
+    """Apply the training thread budget to data loading and inference as well."""
+
+    def fit(self, X, y, sample_weight=None):
+        pool = Pool(X, label=y, weight=sample_weight, thread_count=self.get_param("thread_count"))
+        return super().fit(pool)
+
+    def predict_proba(self, X, **kwargs):
+        kwargs.setdefault("thread_count", self.get_param("thread_count"))
+        return super().predict_proba(X, **kwargs)
+
+    def predict(self, X, **kwargs):
+        kwargs.setdefault("thread_count", self.get_param("thread_count"))
+        return super().predict(X, **kwargs)
+
+    def get_feature_importance(self, data=None, **kwargs):
+        # CatBoost calls this at the end of fit with a separate thread default.
+        kwargs.setdefault("thread_count", self.get_param("thread_count"))
+        return super().get_feature_importance(data=data, **kwargs)
+
+
+class _BalancedCatBoostClassifier(_CatBoostClassifier):
     """Recompute inverse-frequency weights on every fit, including stacking clones."""
 
     def fit(self, X, y, **kwargs):
         return super().fit(X, y, sample_weight=compute_sample_weight("balanced", y), **kwargs)
 
 
-class _BalancedMLPClassifier(neural_network.MLPClassifier):
-    """Balance each training subset independently, leaving preprocessing unweighted."""
+# Nested joblib jobs may fit several clones in threads of the same process.
+# CPU dropout uses the process-wide PyTorch generator even inside fork_rng.
+_TABM_FIT_LOCK = Lock()
+
+
+class TabMClassifier(base.ClassifierMixin, base.BaseEstimator):
+    """Fit TabM on preprocessed numeric features, with one output per class."""
+
+    def __init__(
+        self, *, k=16, n_blocks=2, d_block=96, dropout=0.1, lr=0.002,
+        weight_decay=0.0003, batch_size=128, epochs=20, random_state=42,
+        class_weight=None,
+    ):
+        self.k = k
+        self.n_blocks = n_blocks
+        self.d_block = d_block
+        self.dropout = dropout
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.batch_size = batch_size
+        self.epochs = epochs
+        self.random_state = random_state
+        self.class_weight = class_weight
 
     def fit(self, X, y):
-        return super().fit(X, y, sample_weight=compute_sample_weight("balanced", y))
+        """Train all members independently on the same shuffled batches."""
+        # Keep the VEP-only pipeline independent of the PyTorch installation.
+        import torch
+        from tabm import TabM
+
+        X, y = validate_data(self, X, y, dtype=np.float32, order="C")
+        check_classification_targets(y)
+        self.classes_, indices = np.unique(y, return_inverse=True)
+        if len(self.classes_) < 2:
+            raise ValueError("TabM requires at least two classes.")
+        if self.batch_size < 1 or self.epochs < 1:
+            raise ValueError("batch_size and epochs must be positive.")
+        features = torch.from_numpy(X)
+        labels = torch.as_tensor(indices, dtype=torch.long)
+        weights = None
+        if self.class_weight is not None:
+            weights = torch.as_tensor(
+                compute_class_weight(self.class_weight, classes=self.classes_, y=y),
+                dtype=torch.float32,
+            )
+
+        # Isolate CPU initialization, shuffling and dropout across stacking refits.
+        with _TABM_FIT_LOCK, torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(self.random_state)
+            model = TabM.make(
+                n_num_features=X.shape[1], d_out=len(self.classes_), arch_type="tabm",
+                k=self.k, n_blocks=self.n_blocks, d_block=self.d_block, dropout=self.dropout,
+            )
+            optimizer = torch.optim.AdamW(
+                model.parameters(), lr=self.lr, weight_decay=self.weight_decay,
+            )
+            model.train()
+            for _ in range(self.epochs):
+                for batch in torch.randperm(len(y)).split(self.batch_size):
+                    optimizer.zero_grad(set_to_none=True)
+                    logits = model(features[batch])
+                    # Rows are ordered by sample first, then by ensemble member.
+                    loss = torch.nn.functional.cross_entropy(
+                        logits.flatten(0, 1), labels[batch].repeat_interleave(self.k),
+                        weight=weights,
+                    )
+                    loss.backward()
+                    optimizer.step()
+        self.model_ = model.eval()
+        return self
+
+    def predict_proba(self, X):
+        """Average member probabilities in classes_ order for Brier and stacking."""
+        check_is_fitted(self, "model_")
+        import torch
+
+        X = validate_data(self, X, reset=False, dtype=np.float32, order="C")
+        with torch.inference_mode():
+            logits = self.model_(torch.from_numpy(X))
+            return logits.softmax(dim=-1, dtype=torch.float64).mean(dim=1).numpy()
+
+    def predict(self, X):
+        """Choose the class with the largest mean probability."""
+        probabilities = self.predict_proba(X)
+        return self.classes_[probabilities.argmax(axis=1)]
 
 
 class StratifiedCalibratedSVM(base.ClassifierMixin, base.BaseEstimator):
@@ -632,7 +734,7 @@ def train_extra_trees(
     )
 
 
-def train_xgboost(
+def train_catboost(
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
     X_train: np.ndarray,
     y_train: np.ndarray,
@@ -641,7 +743,7 @@ def train_xgboost(
     random_state: int = 42,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
-    """Tune binary/multiclass XGBoost without early stopping, then refit.
+    """Tune binary or multiclass CatBoost with ordered boosting, then refit.
 
     Args:
         cv_splits: Fixed stratified CV row positions within X_train.
@@ -657,56 +759,44 @@ def train_xgboost(
     n_classes = len(np.unique(y_train))
 
     source_defaults = _source_defaults(source_defaults)
-    options = source_defaults["xgboost"]
-    classifier = (_BalancedXGBClassifier if source_defaults.get("class_weight") == "balanced"
-                  else xgboost.XGBClassifier)
+    options = source_defaults["catboost"]
+    classifier = (_BalancedCatBoostClassifier if source_defaults.get("class_weight") == "balanced"
+                  else _CatBoostClassifier)
 
     def suggest_params(trial: optuna.Trial) -> dict:
-        """Sample tree, learning rate, and regularization settings for XGBoost.
-
-        Args:
-            trial: Current Optuna trial.
-
-        Returns:
-            Candidate tree depth, tree count, learning rate, minimum child weight,
-            and L2 regularization strength.
-        """
+        """Sample tree, learning rate, and regularization settings for CatBoost."""
         return {
-            "max_depth": trial.suggest_int("max_depth", *options["max_depth_range"]),
-            "n_estimators": trial.suggest_categorical(
-                "n_estimators", options["n_estimators_choices"]
+            "depth": trial.suggest_int("depth", *options["depth_range"]),
+            "iterations": trial.suggest_categorical(
+                "iterations", options["iterations_choices"]
             ),
             "learning_rate": trial.suggest_float(
                 "learning_rate", *options["learning_rate_range"], log=True
             ),
-            "min_child_weight": trial.suggest_categorical(
-                "min_child_weight", options["min_child_weight_choices"]
+            "l2_leaf_reg": trial.suggest_float(
+                "l2_leaf_reg", *options["l2_leaf_reg_range"], log=True
             ),
-            "reg_lambda": trial.suggest_float(
-                "reg_lambda", *options["reg_lambda_range"], log=True
+            "random_strength": trial.suggest_float(
+                "random_strength", *options["random_strength_range"]
             ),
         }
 
     def make_model(params: dict, fold: int) -> pipeline.Pipeline:
-        """Build an XGBoost pipeline for the training set's number of classes.
-
-        Args:
-            params: Candidate hyperparameters for XGBClassifier.
-            fold: Fold number supplied by the tuning routine and unused here.
-
-        Returns:
-            An unfitted pipeline with median imputation and XGBoost.
-        """
+        """Choose the loss from the training set's number of classes."""
         del fold
-        objective_params = {"objective": "binary:logistic"}
-        if n_classes > 2:
-            objective_params = {
-                "objective": "multi:softprob", "num_class": n_classes,
-            }
         return _make_pipeline(classifier(
-            **params, **objective_params, subsample=options["subsample"],
-            colsample_bytree=options["colsample_bytree"], reg_alpha=options["reg_alpha"],
-            n_jobs=options["n_jobs"], random_state=random_state,
+            **params,
+            loss_function="Logloss" if n_classes == 2 else "MultiClass",
+            grow_policy=options["grow_policy"],
+            boosting_type=options["boosting_type"],
+            bootstrap_type=options["bootstrap_type"],
+            bagging_temperature=options["bagging_temperature"],
+            rsm=options["rsm"],
+            random_seed=random_state,
+            thread_count=options["thread_count"],
+            task_type=options["task_type"],
+            allow_writing_files=False,
+            verbose=False,
         ))
 
     return _tune_and_refit(
@@ -715,7 +805,7 @@ def train_xgboost(
     )
 
 
-def train_mlp(
+def train_tabm(
     cv_splits: Iterable[tuple[np.ndarray, np.ndarray]],
     X_train: np.ndarray,
     y_train: np.ndarray,
@@ -724,29 +814,35 @@ def train_mlp(
     random_state: int = 42,
     source_defaults: dict | None = None,
 ) -> pipeline.Pipeline:
-    """Tune only the MLP's L2 penalty by inner-fold ordinary Brier loss.
+    """Select TabM parameters and training duration by inner-fold Brier loss.
 
     Accept the full encoded matrix or its 24-column projection without
     S02_missing. Keep the projection in the pipeline so stacking clones use
     the same inputs during tuning, cross-fitting and prediction.
     """
     source_defaults = _source_defaults(source_defaults)
-    options = source_defaults["mlp"]
-    classifier = (_BalancedMLPClassifier if source_defaults.get("class_weight") == "balanced"
-                  else neural_network.MLPClassifier)
+    options = source_defaults["tabm"]
     n_columns = len(ENCODED_FEATURE_IDS)
     X_train = np.asarray(X_train)
     if X_train.ndim != 2 or X_train.shape[1] not in (n_columns, n_columns - 1):
         raise ValueError("Expected all encoded features or all except S02_missing.")
 
     def suggest_params(trial: optuna.Trial) -> dict:
-        return {"alpha": trial.suggest_float("alpha", *options["alpha_range"], log=True)}
+        return {
+            "n_blocks": trial.suggest_int("n_blocks", *options["n_blocks_range"]),
+            "d_block": trial.suggest_categorical("d_block", options["d_block_choices"]),
+            "dropout": trial.suggest_float("dropout", *options["dropout_range"]),
+            "lr": trial.suggest_float("lr", *options["lr_range"], log=True),
+            "weight_decay": trial.suggest_float(
+                "weight_decay", *options["weight_decay_range"], log=True,
+            ),
+            "epochs": trial.suggest_categorical("epochs", options["epochs_choices"]),
+        }
 
     def make_model(params: dict, fold: int) -> pipeline.Pipeline:
-        model = _make_pipeline(classifier(
-            hidden_layer_sizes=tuple(options["hidden_layer_sizes"]),
-            activation=options["activation"], solver=options["solver"],
-            max_iter=options["max_iter"], random_state=random_state, **params,
+        model = _make_pipeline(TabMClassifier(
+            **params, k=options["k"], batch_size=options["batch_size"],
+            random_state=random_state, class_weight=source_defaults.get("class_weight"),
         ), standardize=True)
         if X_train.shape[1] == n_columns:
             projection = preprocessing.FunctionTransformer(
